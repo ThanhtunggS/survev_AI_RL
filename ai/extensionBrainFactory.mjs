@@ -5191,7 +5191,7 @@ function sendGamePing(pingType, pos) {
   return false;
 }
 
-const SUPPORT_PING_TYPES = new Set(['ping_danger', 'ping_coming']);
+const SUPPORT_PING_TYPES = new Set(['ping_danger', 'ping_coming', 'ping_help']);
 
 /**
  * Returns recent teammate `!` (`ping_danger`) and rally (`ping_help` / `ping_coming`) pings.
@@ -12627,8 +12627,8 @@ function pmBuildGoalPriorityMatrix(ctx, stickyKey = null) {
   const noEnemiesAroundForRevive = !!(
     !enemyHasDirectLOS &&
     !ctx.tookRecentDamage &&
-    (!nearestSameFloorEnemy || nearestSameFloorEnemy.dist > 32) &&
-    (!nearestEnemy || nearestEnemy.dist > 26)
+    (!nearestSameFloorEnemy || nearestSameFloorEnemy.dist > 18) &&
+    (!nearestEnemy || nearestEnemy.dist > 16)
   );
   const keepActiveRevive = !!(
     sense.isReviving &&
@@ -12659,6 +12659,7 @@ function pmBuildGoalPriorityMatrix(ctx, stickyKey = null) {
           weightedV: scored.weightedV,
           priority: scored.priority,
           isSurvivalEmergency: !!sense.isReviving,
+          isTeamReviveUrgent: true,
           label: sense.isReviving ? 'REVIVING TEAMMATE' : 'REVIVE TEAMMATE',
           modeLabel: sense.isReviving ? 'REVIVING' : 'REVIVE'
         });
@@ -12740,70 +12741,43 @@ function pmBuildGoalPriorityMatrix(ctx, stickyKey = null) {
 
   // 3a. CAT_12 — Risk-Managed Hard-Cover Retreat (2+ enemies raise riskScore & retreat HP threshold dynamically)
   const combatRisk = usComputeCombatRisk(enemies, localPos, playerLayer, checkBulletObstacleIntersection);
-  if (!config.allAutoHealRetreat) {
-    pmRetreatLatched = false;
-    pmRetreatLatchedAt = 0;
-  } else {
-    const hasThreat = !!(nearestSameFloorEnemy || nearestEnemy);
-    if (
-      hasThreat &&
-      (
-        sense.hpPercent <= combatRisk.retreatEnterHp ||
-        (sense.hpPercent <= combatRisk.retreatDmgEnterHp && ctx.tookRecentDamage)
-      )
-    ) {
-      pmRetreatLatched = true;
-      if (!pmRetreatLatchedAt) pmRetreatLatchedAt = now;
-    } else if (
-      (sense.hpPercent >= combatRisk.retreatExitHp && combatRisk.threatCount < 2) ||
-      (sense.hpPercent >= 96 && !ctx.tookRecentDamage && combatRisk.losCount === 0) ||
-      (!nearestSameFloorEnemy && !ctx.tookRecentDamage) ||
-      (nearestThreatDist > 46 && (now - pmRetreatLatchedAt) >= 2200)
-    ) {
-      pmRetreatLatched = false;
-      pmRetreatLatchedAt = 0;
-    }
-  }
+  // RL Full Combat Autonomy: never hard-latch retreat or force survival-emergency hijack on CAT_12
+  pmRetreatLatched = false;
+  pmRetreatLatchedAt = 0;
 
   const shouldConsiderRetreat = !!(
     config.allAutoHealRetreat &&
-    (
-      pmRetreatLatched ||
-      (
-        (sense.hpPercent <= Math.max(55, combatRisk.retreatEnterHp + 6)) &&
-        ((nearestSameFloorEnemy && nearestSameFloorEnemy.dist < 48) || (ctx.tookRecentDamage && (nearestSameFloorEnemy || nearestEnemy)))
-      )
-    )
+    (nearestSameFloorEnemy || nearestEnemy) &&
+    (nearestThreatDist < 55 || ctx.tookRecentDamage)
   );
   if (shouldConsiderRetreat) {
     const rEnemy = nearestSameFloorEnemy || nearestEnemy;
     const baseRetreat = usGetRetreatScore(sense.hpPercent, combatRisk.riskScore);
-    const retreatRaw = pmRetreatLatched ? Math.max(baseRetreat, 82) : baseRetreat;
+    const retreatRaw = Math.max(baseRetreat, sense.hpPercent <= 85 ? 30 : 18);
     if (retreatRaw > 0 && rEnemy) {
       const cov = wmFindTacticalCover(localPos, rEnemy.pos, playerLayer, sense, enemies);
-      if (cov && cov.pos) {
-        const key = 'combat_retreat';
-        const scored = pmScoreCandidate(retreatRaw, US_CATEGORY_WEIGHTS.CAT_12, 0, 0, US_CATEGORY_D0.CAT_12, key, stickyKey, 0);
-        if (scored) {
-          rankedGoals.push({
-            key,
-            cat: 'CAT_12',
-            kind: 'retreat',
-            pos: cov.pos,
-            hasCover: cov.hasCover,
-            isRedCover: !!cov.isRedCover,
-            threatPos: rEnemy.pos,
-            layer: playerLayer,
-            dist: Math.hypot(cov.pos.x - localPos.x, cov.pos.y - localPos.y),
-            rawDeltaV: retreatRaw,
-            weightedV: scored.weightedV,
-            priority: scored.priority,
-            isUrgentRetreat: pmRetreatLatched || sense.hpPercent <= combatRisk.retreatEnterHp + 6,
-            isSurvivalEmergency: pmRetreatLatched || sense.hpPercent <= combatRisk.retreatEnterHp || (sense.hpPercent <= combatRisk.retreatDmgEnterHp && !!ctx.tookRecentDamage),
-            label: combatRisk.threatCount >= 2 ? `COVER RETREAT (${combatRisk.threatCount}v1)` : 'RETREAT COVER',
-            modeLabel: 'RETREAT'
-          });
-        }
+      const covPos = (cov && cov.pos) ? cov.pos : { x: localPos.x, y: localPos.y };
+      const key = 'combat_retreat';
+      const scored = pmScoreCandidate(retreatRaw, US_CATEGORY_WEIGHTS.CAT_12, 0, 0, US_CATEGORY_D0.CAT_12, key, stickyKey, 0);
+      if (scored) {
+        rankedGoals.push({
+          key,
+          cat: 'CAT_12',
+          kind: 'retreat',
+          pos: covPos,
+          hasCover: !!(cov && cov.hasCover),
+          isRedCover: !!(cov && cov.isRedCover),
+          threatPos: rEnemy.pos,
+          layer: playerLayer,
+          dist: Math.hypot(covPos.x - localPos.x, covPos.y - localPos.y),
+          rawDeltaV: retreatRaw,
+          weightedV: scored.weightedV,
+          priority: scored.priority,
+          isUrgentRetreat: false,
+          isSurvivalEmergency: false,
+          label: combatRisk.threatCount >= 2 ? `RL RETREAT (${combatRisk.threatCount}v1)` : 'RL RETREAT',
+          modeLabel: 'RETREAT'
+        });
       }
     }
   }
@@ -12829,7 +12803,7 @@ function pmBuildGoalPriorityMatrix(ctx, stickyKey = null) {
           weightedV: scored.weightedV,
           priority: scored.priority,
           isOutOfAmmoRetreat: true,
-          isSurvivalEmergency: true,
+          isSurvivalEmergency: false,
           label: 'OUT OF AMMO: RETREAT',
           modeLabel: 'RELOAD'
         });
@@ -13777,6 +13751,7 @@ function tpBuildMovementOrder(matrix, ctx) {
       (topGoal.isSurvivalEmergency && !curEffective.isSurvivalEmergency) ||
       (topGoal.isSurvivalEmergency && curEffective.isSurvivalEmergency && topGoal.priority > curPri + 10) ||
       (!curEffective.isSurvivalEmergency && topGoal.isTeamPingSupport && !curEffective.isTeamPingSupport) ||
+      (!curEffective.isSurvivalEmergency && topGoal.isTeamReviveUrgent && !curEffective.isTeamReviveUrgent) ||
       (!curEffective.isSurvivalEmergency && !curEffective.isActiveCombat && topGoal.isActiveCombat && (!busyPaused || !!ctx.tookRecentDamage)) ||
       (!busyPaused && !curEffective.isSurvivalEmergency && !curEffective.isActiveCombat && curEffective.cat !== 'CAT_11' && curEffective.cat !== 'CAT_17' && !curEffective.isMandatoryGearUpgrade && topGoal.isMandatoryGearUpgrade) ||
       (!busyPaused && !curEffective.isSurvivalEmergency && !curEffective.isCriticalKill && topGoal.isCriticalKill)
@@ -15222,7 +15197,7 @@ function mcExecuteMovementOrder(moveOrder, ctx, preEval) {
   const stop = moveOrder?.activeStop;
 
   // TOP PRIORITY OVERRIDE: Body-Glued Melee Pursuit & Hitbox Alignment (<0.5u edge .. >1.75u edge)
-  if (!ctx.sense?.isDowned && !ctx.sense?.isReviving && preEval?.meleeOverrideActive && preEval?.meleeEnemy) {
+  if (!ctx.sense?.isDowned && !ctx.sense?.isReviving && preEval?.meleeOverrideActive && preEval?.meleeEnemy && !(rlTacticalMove.active && combatInfo?.anyLoadedGun)) {
     const enemy = preEval.meleeEnemy;
     const mSol = mcComputeSurvevMeleeSolution(ctx, enemy);
     const blocked = !!(enemy.sameLayer && checkBulletObstacleIntersection(ctx.localPos, enemy.pos, ctx.playerLayer));
@@ -15470,13 +15445,13 @@ function mcExecuteMovementOrder(moveOrder, ctx, preEval) {
     const hasClearLine = directLineToStop || (ctx.now - mcLastStrafeClearAt < 280);
 
     let wantsCombatMove = true;
-    if (rlTacticalMove.active && !stop.isCriticalKill && stop.isSameFloor !== false && dist <= 52) {
+    if (rlTacticalMove.active && stop.isSameFloor !== false && dist <= 58) {
       const rlGoal = mcComputeRlEnemyFrameGoal(
         ctx.localPos,
         stop.pos,
         ctx.sense?.map?.width || 512,
         ctx.sense?.map?.height || 512,
-        22.0
+        24.0
       );
       moveTarget = rlGoal.pos;
       moveLayer = ctx.playerLayer;
@@ -16638,19 +16613,23 @@ function acExecuteActionLayer(ctx, moveOrder, moveRes, preEval) {
 
   // PRIORITY 2 — Safe / Distance-Gated Health Healing (strictly requires !tookRecentDamage && !enemyHasDirectLOS)
   const rlHb = rlTacticalMove.active ? (rlTacticalMove.healBias || 0) : 0;
-  const healBlocked = tookRecentDamage || now < acCancelHealUntil || enemyHasDirectLOS;
+  const rlForceHeal = !!(rlTacticalMove.active && rlHb > 0.35);
+  const rlSuppressHeal = !!(rlTacticalMove.active && rlHb < -0.35);
+  const healBlocked = rlSuppressHeal || tookRecentDamage || now < acCancelHealUntil || enemyHasDirectLOS;
   const inSafeRetreatCover = !!(
     !enemyHasDirectLOS &&
     nearestThreatDist > 8 &&
-    ((activeStop && activeStop.cat === 'CAT_12' && activeStop.hasCover) || (rlTacticalMove.active && rlHb > 0.25))
+    ((activeStop && activeStop.cat === 'CAT_12' && activeStop.hasCover) || rlForceHeal)
   );
   if (!healBlocked) {
-    if (sense.hpPercent <= Math.max(30, Math.min(88, 60 + rlHb * 20)) && sense.items.healthkit > 0 && (nearestThreatDist > Math.max(12, 34 - rlHb * 12) || inSafeRetreatCover)) {
+    const hkHp = rlForceHeal ? 82 : 60;
+    const bdHp = rlForceHeal ? 95 : 84;
+    if (sense.hpPercent <= hkHp && sense.items.healthkit > 0 && (rlForceHeal || nearestThreatDist > 34 || inSafeRetreatCover)) {
       if (aiUseConsumable('healthkit', now)) {
         return { aimTarget: acResolveAimForUser(typeof moveRes?.navAngle === 'number' ? { mode: 'look', angle: moveRes.navAngle } : null, now) };
       }
     }
-    if (sense.hpPercent <= Math.max(55, Math.min(96, 84 + rlHb * 12)) && sense.items.bandage > 0 && (nearestThreatDist > Math.max(10, 26 - rlHb * 10) || inSafeRetreatCover)) {
+    if (sense.hpPercent <= bdHp && sense.items.bandage > 0 && (rlForceHeal || nearestThreatDist > 26 || inSafeRetreatCover)) {
       if (aiUseConsumable('bandage', now)) {
         return { aimTarget: acResolveAimForUser(typeof moveRes?.navAngle === 'number' ? { mode: 'look', angle: moveRes.navAngle } : null, now) };
       }

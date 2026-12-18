@@ -135,7 +135,175 @@ def validate_syntax_balance(code: str, label: str) -> bool:
 
 
 def patch_rl_tactical_module(rel: str, code: str) -> str:
-    if rel == "src/ai/movementController.js":
+    if rel == "src/core/hooks.js":
+        ping_old = "const SUPPORT_PING_TYPES = new Set(['ping_danger', 'ping_coming']);"
+        assert ping_old in code, "Missing SUPPORT_PING_TYPES anchor"
+        code = code.replace(
+            ping_old,
+            "const SUPPORT_PING_TYPES = new Set(['ping_danger', 'ping_coming', 'ping_help']);",
+            1,
+        )
+
+    elif rel == "src/ai/priorityMatrix.js":
+        rev_old = """  const noEnemiesAroundForRevive = !!(
+    !enemyHasDirectLOS &&
+    !ctx.tookRecentDamage &&
+    (!nearestSameFloorEnemy || nearestSameFloorEnemy.dist > 32) &&
+    (!nearestEnemy || nearestEnemy.dist > 26)
+  );"""
+        assert rev_old in code, "Missing noEnemiesAroundForRevive anchor"
+        rev_new = """  const noEnemiesAroundForRevive = !!(
+    !enemyHasDirectLOS &&
+    !ctx.tookRecentDamage &&
+    (!nearestSameFloorEnemy || nearestSameFloorEnemy.dist > 18) &&
+    (!nearestEnemy || nearestEnemy.dist > 16)
+  );"""
+        code = code.replace(rev_old, rev_new, 1)
+
+        rev_em_old = """          priority: scored.priority,
+          isSurvivalEmergency: !!sense.isReviving,
+          label: sense.isReviving ? 'REVIVING TEAMMATE' : 'REVIVE TEAMMATE',"""
+        assert rev_em_old in code, "Missing CAT_23 isSurvivalEmergency anchor"
+        rev_em_new = """          priority: scored.priority,
+          isSurvivalEmergency: !!sense.isReviving,
+          isTeamReviveUrgent: true,
+          label: sense.isReviving ? 'REVIVING TEAMMATE' : 'REVIVE TEAMMATE',"""
+        code = code.replace(rev_em_old, rev_em_new, 1)
+
+        retreat_old = """  const combatRisk = usComputeCombatRisk(enemies, localPos, playerLayer, checkBulletObstacleIntersection);
+  if (!config.allAutoHealRetreat) {
+    pmRetreatLatched = false;
+    pmRetreatLatchedAt = 0;
+  } else {
+    const hasThreat = !!(nearestSameFloorEnemy || nearestEnemy);
+    if (
+      hasThreat &&
+      (
+        sense.hpPercent <= combatRisk.retreatEnterHp ||
+        (sense.hpPercent <= combatRisk.retreatDmgEnterHp && ctx.tookRecentDamage)
+      )
+    ) {
+      pmRetreatLatched = true;
+      if (!pmRetreatLatchedAt) pmRetreatLatchedAt = now;
+    } else if (
+      (sense.hpPercent >= combatRisk.retreatExitHp && combatRisk.threatCount < 2) ||
+      (sense.hpPercent >= 96 && !ctx.tookRecentDamage && combatRisk.losCount === 0) ||
+      (!nearestSameFloorEnemy && !ctx.tookRecentDamage) ||
+      (nearestThreatDist > 46 && (now - pmRetreatLatchedAt) >= 2200)
+    ) {
+      pmRetreatLatched = false;
+      pmRetreatLatchedAt = 0;
+    }
+  }
+
+  const shouldConsiderRetreat = !!(
+    config.allAutoHealRetreat &&
+    (
+      pmRetreatLatched ||
+      (
+        (sense.hpPercent <= Math.max(55, combatRisk.retreatEnterHp + 6)) &&
+        ((nearestSameFloorEnemy && nearestSameFloorEnemy.dist < 48) || (ctx.tookRecentDamage && (nearestSameFloorEnemy || nearestEnemy)))
+      )
+    )
+  );
+  if (shouldConsiderRetreat) {
+    const rEnemy = nearestSameFloorEnemy || nearestEnemy;
+    const baseRetreat = usGetRetreatScore(sense.hpPercent, combatRisk.riskScore);
+    const retreatRaw = pmRetreatLatched ? Math.max(baseRetreat, 82) : baseRetreat;
+    if (retreatRaw > 0 && rEnemy) {
+      const cov = wmFindTacticalCover(localPos, rEnemy.pos, playerLayer, sense, enemies);
+      if (cov && cov.pos) {
+        const key = 'combat_retreat';
+        const scored = pmScoreCandidate(retreatRaw, US_CATEGORY_WEIGHTS.CAT_12, 0, 0, US_CATEGORY_D0.CAT_12, key, stickyKey, 0);
+        if (scored) {
+          rankedGoals.push({
+            key,
+            cat: 'CAT_12',
+            kind: 'retreat',
+            pos: cov.pos,
+            hasCover: cov.hasCover,
+            isRedCover: !!cov.isRedCover,
+            threatPos: rEnemy.pos,
+            layer: playerLayer,
+            dist: Math.hypot(cov.pos.x - localPos.x, cov.pos.y - localPos.y),
+            rawDeltaV: retreatRaw,
+            weightedV: scored.weightedV,
+            priority: scored.priority,
+            isUrgentRetreat: pmRetreatLatched || sense.hpPercent <= combatRisk.retreatEnterHp + 6,
+            isSurvivalEmergency: pmRetreatLatched || sense.hpPercent <= combatRisk.retreatEnterHp || (sense.hpPercent <= combatRisk.retreatDmgEnterHp && !!ctx.tookRecentDamage),
+            label: combatRisk.threatCount >= 2 ? `COVER RETREAT (${combatRisk.threatCount}v1)` : 'RETREAT COVER',
+            modeLabel: 'RETREAT'
+          });
+        }
+      }
+    }
+  }"""
+        assert retreat_old in code, "Missing CAT_12 retreat block anchor"
+        retreat_new = """  const combatRisk = usComputeCombatRisk(enemies, localPos, playerLayer, checkBulletObstacleIntersection);
+  // RL Full Combat Autonomy: never hard-latch retreat or force survival-emergency hijack on CAT_12
+  pmRetreatLatched = false;
+  pmRetreatLatchedAt = 0;
+
+  const shouldConsiderRetreat = !!(
+    config.allAutoHealRetreat &&
+    (nearestSameFloorEnemy || nearestEnemy) &&
+    (nearestThreatDist < 55 || ctx.tookRecentDamage)
+  );
+  if (shouldConsiderRetreat) {
+    const rEnemy = nearestSameFloorEnemy || nearestEnemy;
+    const baseRetreat = usGetRetreatScore(sense.hpPercent, combatRisk.riskScore);
+    const retreatRaw = Math.max(baseRetreat, sense.hpPercent <= 85 ? 30 : 18);
+    if (retreatRaw > 0 && rEnemy) {
+      const cov = wmFindTacticalCover(localPos, rEnemy.pos, playerLayer, sense, enemies);
+      const covPos = (cov && cov.pos) ? cov.pos : { x: localPos.x, y: localPos.y };
+      const key = 'combat_retreat';
+      const scored = pmScoreCandidate(retreatRaw, US_CATEGORY_WEIGHTS.CAT_12, 0, 0, US_CATEGORY_D0.CAT_12, key, stickyKey, 0);
+      if (scored) {
+        rankedGoals.push({
+          key,
+          cat: 'CAT_12',
+          kind: 'retreat',
+          pos: covPos,
+          hasCover: !!(cov && cov.hasCover),
+          isRedCover: !!(cov && cov.isRedCover),
+          threatPos: rEnemy.pos,
+          layer: playerLayer,
+          dist: Math.hypot(covPos.x - localPos.x, covPos.y - localPos.y),
+          rawDeltaV: retreatRaw,
+          weightedV: scored.weightedV,
+          priority: scored.priority,
+          isUrgentRetreat: false,
+          isSurvivalEmergency: false,
+          label: combatRisk.threatCount >= 2 ? `RL RETREAT (${combatRisk.threatCount}v1)` : 'RL RETREAT',
+          modeLabel: 'RETREAT'
+        });
+      }
+    }
+  }"""
+        code = code.replace(retreat_old, retreat_new, 1)
+
+        oammo_old = """          isOutOfAmmoRetreat: true,
+          isSurvivalEmergency: true,"""
+        assert oammo_old in code, "Missing CAT_16 isOutOfAmmoRetreat anchor"
+        oammo_new = """          isOutOfAmmoRetreat: true,
+          isSurvivalEmergency: false,"""
+        code = code.replace(oammo_old, oammo_new, 1)
+
+    elif rel == "src/ai/tourPlanner.js":
+        tp_old = "      (!curEffective.isSurvivalEmergency && topGoal.isTeamPingSupport && !curEffective.isTeamPingSupport) ||"
+        assert tp_old in code, "Missing tourPlanner team ping preempt anchor"
+        tp_new = """      (!curEffective.isSurvivalEmergency && topGoal.isTeamPingSupport && !curEffective.isTeamPingSupport) ||
+      (!curEffective.isSurvivalEmergency && topGoal.isTeamReviveUrgent && !curEffective.isTeamReviveUrgent) ||"""
+        code = code.replace(tp_old, tp_new, 1)
+
+    elif rel == "src/ai/movementController.js":
+        melee_old = "  if (!ctx.sense?.isDowned && !ctx.sense?.isReviving && preEval?.meleeOverrideActive && preEval?.meleeEnemy) {"
+        assert melee_old in code, "Missing meleeOverrideActive anchor"
+        code = code.replace(
+            melee_old,
+            "  if (!ctx.sense?.isDowned && !ctx.sense?.isReviving && preEval?.meleeOverrideActive && preEval?.meleeEnemy && !(rlTacticalMove.active && combatInfo?.anyLoadedGun)) {",
+            1,
+        )
         helper_anchor = "export function mcExecuteMovementOrder(moveOrder, ctx, preEval) {"
         cleaned_anchor = "function mcExecuteMovementOrder(moveOrder, ctx, preEval) {"
         assert cleaned_anchor in code, "Missing mcExecuteMovementOrder anchor"
@@ -192,13 +360,13 @@ function mcExecuteMovementOrder(moveOrder, ctx, preEval) {"""
         combat_old = """    if (!stop.isCriticalKill && hasClearLine && stop.isSameFloor !== false && activeGun && dist <= activeGun.range * 0.92) {"""
         assert combat_old in code, "Missing combat strafe anchor"
         combat_new = """    let wantsCombatMove = true;
-    if (rlTacticalMove.active && !stop.isCriticalKill && stop.isSameFloor !== false && dist <= 52) {
+    if (rlTacticalMove.active && stop.isSameFloor !== false && dist <= 58) {
       const rlGoal = mcComputeRlEnemyFrameGoal(
         ctx.localPos,
         stop.pos,
         ctx.sense?.map?.width || 512,
         ctx.sense?.map?.height || 512,
-        22.0
+        24.0
       );
       moveTarget = rlGoal.pos;
       moveLayer = ctx.playerLayer;
@@ -226,19 +394,23 @@ function mcExecuteMovementOrder(moveOrder, ctx, preEval) {"""
     if (sense.hpPercent <= 84 && sense.items.bandage > 0 && (nearestThreatDist > 26 || inSafeRetreatCover)) {"""
         assert heal_old in code, "Missing PRIORITY 2 heal anchor"
         heal_new = """  const rlHb = rlTacticalMove.active ? (rlTacticalMove.healBias || 0) : 0;
-  const healBlocked = tookRecentDamage || now < acCancelHealUntil || enemyHasDirectLOS;
+  const rlForceHeal = !!(rlTacticalMove.active && rlHb > 0.35);
+  const rlSuppressHeal = !!(rlTacticalMove.active && rlHb < -0.35);
+  const healBlocked = rlSuppressHeal || tookRecentDamage || now < acCancelHealUntil || enemyHasDirectLOS;
   const inSafeRetreatCover = !!(
     !enemyHasDirectLOS &&
     nearestThreatDist > 8 &&
-    ((activeStop && activeStop.cat === 'CAT_12' && activeStop.hasCover) || (rlTacticalMove.active && rlHb > 0.25))
+    ((activeStop && activeStop.cat === 'CAT_12' && activeStop.hasCover) || rlForceHeal)
   );
   if (!healBlocked) {
-    if (sense.hpPercent <= Math.max(30, Math.min(88, 60 + rlHb * 20)) && sense.items.healthkit > 0 && (nearestThreatDist > Math.max(12, 34 - rlHb * 12) || inSafeRetreatCover)) {
+    const hkHp = rlForceHeal ? 82 : 60;
+    const bdHp = rlForceHeal ? 95 : 84;
+    if (sense.hpPercent <= hkHp && sense.items.healthkit > 0 && (rlForceHeal || nearestThreatDist > 34 || inSafeRetreatCover)) {
       if (aiUseConsumable('healthkit', now)) {
         return { aimTarget: acResolveAimForUser(typeof moveRes?.navAngle === 'number' ? { mode: 'look', angle: moveRes.navAngle } : null, now) };
       }
     }
-    if (sense.hpPercent <= Math.max(55, Math.min(96, 84 + rlHb * 12)) && sense.items.bandage > 0 && (nearestThreatDist > Math.max(10, 26 - rlHb * 10) || inSafeRetreatCover)) {"""
+    if (sense.hpPercent <= bdHp && sense.items.bandage > 0 && (rlForceHeal || nearestThreatDist > 26 || inSafeRetreatCover)) {"""
         code = code.replace(heal_old, heal_new, 1)
 
     return code
