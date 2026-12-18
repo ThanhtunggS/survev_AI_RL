@@ -1,0 +1,16 @@
+{
+  "name": "survev-ai-brain",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Survev AI Brain with integrated RFC 6455 WebSocket client, mock server, and full extension AI engine",
+  "main": "index.mjs",
+  "scripts": {
+    "start": "node index.mjs",
+    "test": "node selfTest.mjs",
+    "mock-server": "node mockServer.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
