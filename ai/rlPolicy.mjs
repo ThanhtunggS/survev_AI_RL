@@ -514,13 +514,16 @@ export function extractRlV3Observation(world, brain, tracker, now) {
     // [36..41] Gas & Match phase
     const curGas = world.getCurrentGasCircle();
     const safeGas = world.getSafeGasCircle();
-    const distFromSafe = Math.hypot(self.pos.x - safeGas.pos.x, self.pos.y - safeGas.pos.y);
+    const toSafeDx = safeGas.pos.x - self.pos.x;
+    const toSafeDy = safeGas.pos.y - self.pos.y;
+    const distFromSafe = Math.hypot(toSafeDx, toSafeDy);
     const distToSafeEdge = distFromSafe - safeGas.rad;
     const inGas = world.gas.mode !== 0 && (Math.hypot(self.pos.x - curGas.pos.x, self.pos.y - curGas.pos.y) > curGas.rad) ? 1 : 0;
+    const safeInv = distFromSafe > 1.0 ? (1.0 / distFromSafe) : 0.0;
     obs[36] = inGas;
     obs[37] = clamp(distToSafeEdge / 120, -1, 1);
-    obs[38] = clamp((safeGas.pos.x - self.pos.x) / 256, -1, 1);
-    obs[39] = clamp((safeGas.pos.y - self.pos.y) / 256, -1, 1);
+    obs[38] = clamp(toSafeDx * safeInv, -1, 1);
+    obs[39] = clamp(toSafeDy * safeInv, -1, 1);
     obs[40] = world.gas.mode === 2 ? 1 : 0;
     obs[41] = world.aliveCount > 0 ? clamp(world.aliveCount / 40, 0, 1) : 0.5;
 
@@ -714,6 +717,10 @@ export class RlBotController {
         this.lastLiveEnemyCount = 0;
         this.lastGearTierSum = 0;
         this.lastGunScoreSum = 0;
+        this.lastOutsideSafeDist = null;
+        this.lastSafeGasX = 0;
+        this.lastSafeGasY = 0;
+        this.lastSafeGasRad = -1;
         this.trackedEnemyDmg = new Map();
         this.posHistory = [];
         this.lastDamagedAt = 0;
@@ -759,6 +766,32 @@ export class RlBotController {
         }
         this.prevInBunker = curInBunker;
         this.inBunker = curInBunker;
+
+        // Potential-based safe-zone shaping: Phi(s) = -max(0, dist_outside_safe_circle)
+        // Zero inside safe zone (full tactical freedom); resets cleanly when the safe circle shifts phase.
+        if (world.gas && world.gas.mode !== 0 && self.pos && typeof world.getSafeGasCircle === "function") {
+            const safeGas = world.getSafeGasCircle();
+            if (safeGas && safeGas.pos && safeGas.rad > 0) {
+                const outsideSafeDist = Math.max(
+                    0,
+                    Math.hypot(self.pos.x - safeGas.pos.x, self.pos.y - safeGas.pos.y) - safeGas.rad,
+                );
+                const stageShifted =
+                    this.lastOutsideSafeDist === null ||
+                    Math.hypot(safeGas.pos.x - this.lastSafeGasX, safeGas.pos.y - this.lastSafeGasY) > 0.5 ||
+                    Math.abs(safeGas.rad - this.lastSafeGasRad) > 0.5;
+                if (!stageShifted) {
+                    const deltaDist = this.lastOutsideSafeDist - outsideSafeDist;
+                    if (Math.abs(deltaDist) > 1e-4) {
+                        this.pendingReward += clamp(deltaDist * 0.015, -0.35, 0.35);
+                    }
+                }
+                this.lastOutsideSafeDist = outsideSafeDist;
+                this.lastSafeGasX = safeGas.pos.x;
+                this.lastSafeGasY = safeGas.pos.y;
+                this.lastSafeGasRad = safeGas.rad;
+            }
+        }
 
         let dmgThisStep = 0;
         const brainEnemies = brain?.state?.enemies;
@@ -872,8 +905,7 @@ export class RlBotController {
         this.lastObs = obs;
         const validMask = buildValidCmdMask(obs);
 
-        // Tactical shaping: survival tick + safe cover heal + anti-stall when exposed
-        this.pendingReward += 0.004;
+        // Tactical shaping: safe cover heal + anti-stall when exposed in combat
         if (obs[35] > 0.5 && obs[30] < 0.5 && (obs[12] > 0.5 || obs[13] > 0.5)) {
             this.pendingReward += 0.02;
         }
