@@ -14,16 +14,18 @@ Bộ não AI bot Survev tích hợp **Hierarchical Reinforcement Learning V2** c
 
 ### Cấu trúc thư mục chuẩn
 
-Clone cả **3 repository** đặt **cùng một thư mục cha** (ví dụ `survev-workspace/`):
+Để train RL trong môi trường game Survev thật (đủ map, vật phẩm, vòng bo, tòa nhà), bạn nên tải thêm **mã nguồn Survev** (`survev-master` để chạy Local Survev Server) cùng **3 repository AI** đặt chung một thư mục cha (ví dụ `survev-workspace/`):
 
 ```text
 survev-workspace/
+├── survev-master/      # Mã nguồn game Survev (để bật Local Survev Server khi train thật)
 ├── AI_training/        # Launcher, PyTorch Masked PPO Trainer & Live Web Dashboard
 ├── survev_AI_NORL/     # Bot cổ điển (rule-based) làm đối thủ chuẩn & baseline
 └── survev_AI_RL/       # Repo này (bot RL V2 + weights + metrics)
 ```
 
-> Nếu đặt các thư mục ở vị trí khác, có thể truyền cờ `--ai-dir` / `--rl-ai-dir` hoặc đặt biến môi trường `SURVEV_AI_NORL_DIR`, `SURVEV_AI_RL_DIR`, `NODE_BIN`.
+> - **Lưu ý:** nếu chỉ muốn test nhanh offline bằng `--mock`, bạn không bắt buộc phải tải `survev-master`, nhưng Mock Server chỉ là môi trường giả lập đơn giản — muốn train RL đạt chất lượng thật, hãy tải `survev-master` (hoặc trỏ `--url` tới một Survev server đang chạy sẵn).
+> - Nếu đặt các thư mục ở vị trí khác, có thể truyền cờ `--ai-dir` / `--rl-ai-dir` hoặc đặt biến môi trường `SURVEV_AI_NORL_DIR`, `SURVEV_AI_RL_DIR`, `NODE_BIN`.
 
 ### Bước 1 — Cài đặt môi trường
 
@@ -100,7 +102,7 @@ python -m venv .venv
 
 #### Cách 3: Train trên Local Survev Server (`http://127.0.0.1:8000`, `region=local`)
 
-Khuyến nghị bật 1 server Survev local trước, sau đó thả hỗn hợp bot NORL + bot RL để RL học trong môi trường thật:
+Khuyến nghị bật Local Survev Server từ mã nguồn `survev-master` trước (xem `README` của `survev-master`, cài `pnpm install` và chạy dev server trên cổng `8000`/`8001`/`3000`), sau đó thả hỗn hợp bot NORL + bot RL để RL học trong môi trường game thật:
 
 - **Linux / macOS:**
   ```bash
