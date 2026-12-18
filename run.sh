@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -e
-NODE_BIN="/home/tung/.local/node-v22/bin/node"
-if [ ! -x "$NODE_BIN" ]; then
-  NODE_BIN="node"
+if [ -z "${NODE_BIN:-}" ]; then
+  if [ -x "$HOME/.local/node-v22/bin/node" ]; then
+    NODE_BIN="$HOME/.local/node-v22/bin/node"
+  else
+    NODE_BIN="node"
+  fi
 fi
 exec "$NODE_BIN" "$(cd "$(dirname "$0")" && pwd)/index.mjs" "$@"

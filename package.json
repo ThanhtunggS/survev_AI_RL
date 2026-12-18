@@ -1,9 +1,9 @@
 {
-  "name": "survev-ai-brain",
+  "name": "survev-ai-rl",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Survev AI Brain with integrated RFC 6455 WebSocket client, mock server, and full extension AI engine",
+  "description": "Survev Hierarchical RL V2 AI Brain (76-dim obs + 16-ray Lidar -> 18-dim continuous macro + tactical combat control) over WebSocket",
   "main": "index.mjs",
   "scripts": {
     "start": "node index.mjs",

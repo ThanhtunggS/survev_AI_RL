@@ -1,4 +1,4 @@
-// Browser-Faithful Bridge between WebSocket WorldState and ~/survev_freefireaim_extension Brain
+// Browser-Faithful Bridge between WebSocket WorldState and survev_freefireaim_extension Brain
 
 import { math, sameLayer, v2 } from "../geom.mjs";
 import { GAME_CONFIG } from "../defsData.mjs";

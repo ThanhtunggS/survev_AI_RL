@@ -390,7 +390,7 @@ function formatBotStatusLine(slot) {
 async function main() {
     const major = parseInt((process.versions && process.versions.node ? process.versions.node : "12").split(".")[0], 10) || 12;
     if (major < 16) {
-        console.error(`Lỗi: Node.js ${process.versions.node} quá cũ. Hãy chạy bằng /home/tung/.local/node-v22/bin/node hoặc ./run.sh`);
+        console.error(`Lỗi: Node.js ${process.versions.node} quá cũ (cần Node.js >= 18). Hãy cài Node.js >= 18 hoặc chạy với NODE_BIN=/path/to/node ./run.sh`);
         process.exit(1);
     }
     const rawArgv = process.argv.slice(2);
