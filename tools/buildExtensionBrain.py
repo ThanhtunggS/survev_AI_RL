@@ -688,6 +688,46 @@ function updateAllAutomaticTargeting(sense, enemies, now = performance.now()) {"
     if (sense.hpPercent <= bdHp && sense.items.bandage > 0 && (rlForceHeal || nearestThreatDist > 26 || inSafeRetreatCover)) {"""
         code = code.replace(heal_old, heal_new, 1)
 
+    elif rel == "src/loot/autoLoot.js":
+        # Allow pass-by Auto-Loot for non-swapping pickups ONLY:
+        # guns when at least 1 gun slot is empty (never swap equipped guns or melee!).
+        old_obj = """  // Strictly NEVER swap or pick up guns or melee weapons on pass-by Auto Loot!
+  if (isGunType(id) || isMeleeType(id)) {
+    return false;
+  }"""
+        new_obj = """  // Pass-by Auto Loot: strictly NEVER swap weapons or pick up melee;
+  // allow free pass-by gun pickup ONLY when a gun slot is empty (no swap required).
+  if (isMeleeType(id)) {
+    return false;
+  }
+  if (isGunType(id)) {
+    const hasEmptyGunSlot = !sense.guns?.[0]?.type || !sense.guns?.[1]?.type;
+    return !!(isBotMode && hasEmptyGunSlot);
+  }"""
+        assert old_obj in code, "Missing autoLoot alShouldLootByObject weapon guard anchor"
+        code = code.replace(old_obj, new_obj, 1)
+
+        old_upd = """  if (closest) {
+    // Never press F on guns or melee weapons during pass-by Auto Loot (even if a prompt is visible)
+    if (isGunType(closest.type) || isMeleeType(closest.type)) {
+      return;
+    }
+    if (!alShouldLootByObject(closest, sense, isBotMode)) {
+      return;
+    }
+  }"""
+        new_upd = """  if (closest) {
+    // Never press F on melee weapons or when picking up a gun would swap an equipped gun
+    if (isMeleeType(closest.type)) {
+      return;
+    }
+    if (!alShouldLootByObject(closest, sense, isBotMode)) {
+      return;
+    }
+  }"""
+        assert old_upd in code, "Missing autoLoot updateAutoLoot weapon guard anchor"
+        code = code.replace(old_upd, new_upd, 1)
+
     return code
 
 

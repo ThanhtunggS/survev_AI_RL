@@ -631,3 +631,207 @@ export async function findGame(apiBaseUrl, opts = {}) {
     }
     return res.json;
 }
+
+/**
+ * Forms a private pure-faction party via Survev's `/team_v2` WebSocket (`autoFill: false`),
+ * obtains individual `{ wsUrl, joinToken }` match tickets for all `members`, and closes
+ * all `/team_v2` sockets immediately once `joinGame` arrives.
+ * Guarantees all `members` enter the exact same Squad/Duo group with ZERO outsiders auto-filled.
+ */
+export function findTeamGame(apiBaseUrl, members, opts = {}) {
+    if (!Array.isArray(members) || members.length === 0) {
+        return Promise.reject(new Error("findTeamGame requires at least 1 member"));
+    }
+
+    const base = apiBaseUrl.replace(/\/+$/, "");
+    const wsBase = base.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:");
+    const teamWsUrl = `${wsBase}/team_v2`;
+    const region = opts.region || "local";
+    const zones = opts.zones || [region];
+    const gameModeIdx = opts.gameModeIdx !== undefined ? opts.gameModeIdx : 2;
+    const version = opts.version;
+    const timeoutMs = opts.timeoutMs !== undefined ? opts.timeoutMs : 12000;
+    const wsOpts = {
+        impl: opts.wsImpl || "integrated",
+        origin: opts.origin || undefined,
+        userAgent: opts.userAgent || undefined,
+        headers: opts.headers || undefined,
+        connectTimeoutMs: Math.min(timeoutMs, 8000),
+    };
+
+    return new Promise((resolve, reject) => {
+        const sockets = [];
+        const tickets = new Array(members.length).fill(null);
+        let ticketsReceived = 0;
+        let settled = false;
+        let followersStarted = false;
+        let playSent = false;
+        let activeCount = members.length;
+
+        const closeAll = () => {
+            for (let i = 0; i < sockets.length; i++) {
+                try {
+                    if (sockets[i]) sockets[i].close("done", 1000);
+                } catch (_) {
+                    // ignore
+                }
+            }
+        };
+
+        const finishOk = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            closeAll();
+            resolve(tickets.slice(0, activeCount));
+        };
+
+        const finishErr = (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            closeAll();
+            reject(err instanceof Error ? err : new Error(String(err)));
+        };
+
+        const timer = setTimeout(() => {
+            finishErr(new Error(`team_v2 timeout (${timeoutMs}ms) while forming party of ${activeCount}`));
+        }, timeoutMs);
+        if (typeof timer.unref === "function") timer.unref();
+
+        const sendPlay = (leaderWs) => {
+            if (playSent || settled) return;
+            playSent = true;
+            const playPayload = {
+                type: "playGame",
+                data: {
+                    version,
+                    region,
+                    zones,
+                },
+            };
+            if (opts.turnstileToken) {
+                playPayload.data.turnstileToken = opts.turnstileToken;
+            }
+            leaderWs.send(JSON.stringify(playPayload));
+        };
+
+        const attachMemberSocket = (memberIdx, onOpenFn) => {
+            const ws = new IntegratedWebSocket(teamWsUrl, wsOpts);
+            sockets[memberIdx] = ws;
+
+            ws.onOpen = () => {
+                if (settled) {
+                    ws.close("aborted", 1000);
+                    return;
+                }
+                onOpenFn(ws);
+            };
+
+            ws.onMessage = (raw) => {
+                if (settled) return;
+                let msg;
+                try {
+                    const txt = typeof raw === "string"
+                        ? raw
+                        : Buffer.from(raw instanceof ArrayBuffer ? new Uint8Array(raw) : raw).toString("utf8");
+                    msg = JSON.parse(txt);
+                } catch (_) {
+                    return;
+                }
+                if (!msg || typeof msg !== "object") return;
+
+                if (msg.type === "error") {
+                    const errCode = (msg.data && msg.data.type) || "team_error";
+                    finishErr(new Error(`team_v2 error: ${errCode}`));
+                    return;
+                }
+
+                if (msg.type === "joinGame" && msg.data && Array.isArray(msg.data.urls) && msg.data.urls[0]) {
+                    if (!tickets[memberIdx]) {
+                        tickets[memberIdx] = {
+                            wsUrl: msg.data.urls[0],
+                            joinToken: msg.data.joinToken || "",
+                        };
+                        ticketsReceived++;
+                        if (ticketsReceived >= activeCount) {
+                            finishOk();
+                        }
+                    }
+                    return;
+                }
+
+                if (memberIdx === 0 && msg.type === "state" && msg.data && msg.data.room) {
+                    const room = msg.data.room;
+                    if (room.lastError) {
+                        finishErr(new Error(`team_v2 room error: ${room.lastError}`));
+                        return;
+                    }
+                    if (room.gameModeIdx !== gameModeIdx) {
+                        finishErr(new Error(`team_v2 mode mismatch: wanted ${gameModeIdx}, server set ${room.gameModeIdx}`));
+                        return;
+                    }
+                    const roomCode = String(room.roomUrl || "").replace(/^#/, "");
+                    const maxP = Math.max(1, room.maxPlayers || activeCount);
+                    if (maxP < activeCount) {
+                        activeCount = maxP;
+                    }
+                    const players = Array.isArray(msg.data.players) ? msg.data.players : [];
+
+                    if (!followersStarted && roomCode) {
+                        followersStarted = true;
+                        if (activeCount <= 1) {
+                            sendPlay(ws);
+                        } else {
+                            for (let j = 1; j < activeCount; j++) {
+                                const fName = (members[j] && members[j].name) || `Bot_${j + 1}`;
+                                attachMemberSocket(j, (fWs) => {
+                                    fWs.send(JSON.stringify({
+                                        type: "join",
+                                        data: {
+                                            roomUrl: roomCode,
+                                            playerData: { name: fName },
+                                        },
+                                    }));
+                                });
+                            }
+                        }
+                    }
+
+                    if (!playSent && players.length >= activeCount) {
+                        sendPlay(ws);
+                    }
+                }
+            };
+
+            ws.onError = (err) => {
+                if (!settled && ticketsReceived < activeCount) {
+                    finishErr(err || new Error("team_v2 websocket error"));
+                }
+            };
+
+            ws.onClose = (code, reason) => {
+                if (!settled && ticketsReceived < activeCount && !tickets[memberIdx]) {
+                    finishErr(new Error(`team_v2 closed early (code=${code}${reason ? `, reason=${reason}` : ""})`));
+                }
+            };
+        };
+
+        const leaderName = (members[0] && members[0].name) || "Bot_1";
+        attachMemberSocket(0, (leaderWs) => {
+            leaderWs.send(JSON.stringify({
+                type: "create",
+                data: {
+                    roomData: {
+                        roomUrl: "",
+                        findingGame: false,
+                        region,
+                        autoFill: false,
+                        gameModeIdx,
+                    },
+                    playerData: { name: leaderName },
+                },
+            }));
+        });
+    });
+}

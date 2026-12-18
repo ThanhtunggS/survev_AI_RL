@@ -17895,9 +17895,14 @@ function alShouldLootByObject(loot, sense, isBotMode = false) {
   if (!loot || !loot.active || !loot.type || !sense) return false;
   const id = String(loot.type);
 
-  // Strictly NEVER swap or pick up guns or melee weapons on pass-by Auto Loot!
-  if (isGunType(id) || isMeleeType(id)) {
+  // Pass-by Auto Loot: strictly NEVER swap weapons or pick up melee;
+  // allow free pass-by gun pickup ONLY when a gun slot is empty (no swap required).
+  if (isMeleeType(id)) {
     return false;
+  }
+  if (isGunType(id)) {
+    const hasEmptyGunSlot = !sense.guns?.[0]?.type || !sense.guns?.[1]?.type;
+    return !!(isBotMode && hasEmptyGunSlot);
   }
 
   // Armor / Helmet / Backpack (strictly higher level across net state + DOM HUD fallback)
@@ -17969,8 +17974,8 @@ function updateAutoLoot(sense, now = performance.now()) {
   }
 
   if (closest) {
-    // Never press F on guns or melee weapons during pass-by Auto Loot (even if a prompt is visible)
-    if (isGunType(closest.type) || isMeleeType(closest.type)) {
+    // Never press F on melee weapons or when picking up a gun would swap an equipped gun
+    if (isMeleeType(closest.type)) {
       return;
     }
     if (!alShouldLootByObject(closest, sense, isBotMode)) {

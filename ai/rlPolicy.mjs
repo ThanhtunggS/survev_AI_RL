@@ -713,7 +713,7 @@ export class RlBotController {
         this.lastKills = 0;
         this.lastLiveEnemyCount = 0;
         this.lastGearTierSum = 0;
-        this.lastBestGunScore = 0;
+        this.lastGunScoreSum = 0;
         this.trackedEnemyDmg = new Map();
         this.posHistory = [];
         this.lastDamagedAt = 0;
@@ -799,10 +799,11 @@ export class RlBotController {
         }
         const g0 = sense?.guns?.[0]?.score || 0;
         const g1 = sense?.guns?.[1]?.score || 0;
-        const bestGun = Math.max(g0, g1);
-        if (bestGun > this.lastBestGunScore + 8) {
-            this.pendingReward += 0.15;
-            this.lastBestGunScore = bestGun;
+        const gunScoreSum = g0 + g1;
+        if (gunScoreSum > this.lastGunScoreSum + 4) {
+            const delta = gunScoreSum - this.lastGunScoreSum;
+            this.pendingReward += clamp(delta * 0.004, 0.05, 0.60);
+            this.lastGunScoreSum = gunScoreSum;
         }
     }
 

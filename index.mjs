@@ -4,7 +4,7 @@
 import readline from "readline";
 import { GAME_CONFIG, PROTOCOL_VERSION } from "./defsData.mjs";
 import { startMockServer } from "./mockServer.mjs";
-import { fetchSiteInfo, findGame, IntegratedWebSocket } from "./ws.mjs";
+import { fetchSiteInfo, findGame, findTeamGame, IntegratedWebSocket } from "./ws.mjs";
 import { WsBotClient } from "./wsBotClient.mjs";
 import { DEFAULT_RL_POLICY_PATH, RlPolicyModel } from "./ai/rlPolicy.mjs";
 
@@ -67,6 +67,7 @@ Options:
   --rl-bc-record          Ghi dữ liệu mẫu Behavior Cloning từ giáo viên NORL gửi về /bc_batch
   --rl-trainer <url>      URL PPO Trainer HTTP (vd http://127.0.0.1:8765)
   --rl-disabled           Tắt điều chỉnh RL (dùng trọng số cố định 1.0x)
+  --pure-teams            Ghép team thuần qua /team_v2 (autoFill=false) cho Duo/Squad
   --ws-impl <mode>        WebSocket transport: integrated | native (mặc định: "integrated")
   --self-test             Chạy kiểm tra offline WebSocket & AI end-to-end
   --verbose               In thêm log chi tiết kết nối / rời trận
@@ -107,6 +108,7 @@ function parseArgs(argv) {
         rlBcRecord: false,
         rlTrainer: "",
         rlDisabled: false,
+        pureTeams: false,
         wsImpl: "integrated",
         selfTest: false,
         verbose: false,
@@ -157,6 +159,7 @@ function parseArgs(argv) {
             case "--rl-bc-record": opts.rlBcRecord = true; break;
             case "--rl-trainer": opts.rlTrainer = next() || ""; break;
             case "--rl-disabled": opts.rlDisabled = true; break;
+            case "--pure-teams": opts.pureTeams = true; break;
             case "--ws-impl": opts.wsImpl = next() || "integrated"; break;
             case "--self-test": opts.selfTest = true; break;
             case "--verbose": opts.verbose = true; break;
@@ -438,7 +441,23 @@ async function main() {
     }
 
     const targetLabel = opts.ws || opts.api;
-    const modeLabel = TEAM_MODE_LABELS[opts.mode === 1 ? 2 : (opts.mode === 2 ? 4 : 1)] || `Mode ${opts.mode}`;
+    let teamSize = opts.mode === 1 ? 2 : (opts.mode === 2 ? 4 : 1);
+    if (opts.pureTeams && opts.api && !opts.ws && !opts.mock) {
+        try {
+            const siteHeaders = {};
+            if (opts.origin) siteHeaders.Origin = opts.origin;
+            if (opts.userAgent) siteHeaders["User-Agent"] = opts.userAgent;
+            const siteInfo = await fetchSiteInfo(opts.api, { headers: siteHeaders, timeoutMs: 4000 });
+            const modeCfg = siteInfo && Array.isArray(siteInfo.modes) ? siteInfo.modes[opts.mode] : null;
+            if (modeCfg && typeof modeCfg.teamMode === "number" && modeCfg.teamMode >= 1) {
+                teamSize = modeCfg.teamMode;
+            }
+        } catch (_) {
+            // fallback to default teamSize mapping
+        }
+    }
+    const usePureTeams = Boolean(opts.pureTeams && opts.api && !opts.ws && !opts.mock && teamSize > 1);
+    const modeLabel = TEAM_MODE_LABELS[teamSize] || `Mode ${opts.mode}`;
 
     if (opts.jsonStatus) {
         emitJson({
@@ -496,6 +515,129 @@ async function main() {
         }
     };
 
+    const pureTeamQueue = (() => {
+        const waiting = [];
+        let flushTimer = null;
+        let teamV2Supported = true;
+        let loggedFallback = false;
+
+        const buildHeaders = () => {
+            const headers = {};
+            if (opts.origin) headers.Origin = opts.origin;
+            if (opts.userAgent) headers["User-Agent"] = opts.userAgent;
+            return headers;
+        };
+
+        const fallbackIndividual = async (entry, headers) => {
+            const res = await findGame(opts.api, {
+                region: opts.region,
+                zones: [opts.region],
+                version: PROTOCOL_VERSION,
+                playerCount: 1,
+                autoFill: true,
+                gameModeIdx: opts.mode,
+                turnstileToken: opts.turnstileToken || undefined,
+                headers,
+            });
+            if (res.type !== "success") {
+                throw new Error(`find_game_v2 failed: ${JSON.stringify(res)}`);
+            }
+            return { wsUrl: res.res.urls[0], joinToken: res.res.joinToken };
+        };
+
+        const dispatchBatch = async (batch) => {
+            if (!batch || batch.length === 0) return;
+            const headers = buildHeaders();
+            if (teamV2Supported) {
+                try {
+                    const tickets = await findTeamGame(opts.api, batch.map((b) => ({ name: b.name })), {
+                        region: opts.region,
+                        zones: [opts.region],
+                        version: PROTOCOL_VERSION,
+                        gameModeIdx: opts.mode,
+                        turnstileToken: opts.turnstileToken || undefined,
+                        wsImpl: opts.wsImpl,
+                        origin: opts.origin || undefined,
+                        userAgent: opts.userAgent || undefined,
+                        headers,
+                    });
+                    for (let i = 0; i < batch.length; i++) {
+                        if (tickets[i] && tickets[i].wsUrl) {
+                            batch[i].resolve(tickets[i]);
+                        } else {
+                            batch[i].reject(new Error("team_v2 returned incomplete ticket"));
+                        }
+                    }
+                    return;
+                } catch (err) {
+                    const msg = (err && err.message) || String(err);
+                    if (/HTTP 404|team_v2.*404|create_failed/i.test(msg)) {
+                        teamV2Supported = false;
+                    }
+                    if (!loggedFallback) {
+                        loggedFallback = true;
+                        emitLog("error", `[PureTeam] /team_v2 failed (${msg}) — falling back to individual find_game_v2`);
+                    }
+                }
+            }
+
+            await Promise.all(
+                batch.map((entry) =>
+                    fallbackIndividual(entry, headers).then(entry.resolve, entry.reject),
+                ),
+            );
+        };
+
+        const drainFullParties = () => {
+            while (waiting.length >= teamSize) {
+                const batch = waiting.splice(0, teamSize);
+                dispatchBatch(batch);
+            }
+            if (waiting.length === 0 && flushTimer) {
+                clearTimeout(flushTimer);
+                flushTimer = null;
+            }
+        };
+
+        const requestMatch = (name) =>
+            new Promise((resolve, reject) => {
+                if (shuttingDown) {
+                    reject(new Error("Shutting down"));
+                    return;
+                }
+                waiting.push({ name, resolve, reject });
+                drainFullParties();
+                if (waiting.length > 0 && !flushTimer) {
+                    flushTimer = setTimeout(() => {
+                        flushTimer = null;
+                        if (shuttingDown || waiting.length === 0) return;
+                        while (waiting.length > 0) {
+                            const batch = waiting.splice(0, teamSize);
+                            dispatchBatch(batch);
+                        }
+                    }, 2200);
+                    if (typeof flushTimer.unref === "function") flushTimer.unref();
+                }
+            });
+
+        const stop = () => {
+            if (flushTimer) {
+                clearTimeout(flushTimer);
+                flushTimer = null;
+            }
+            while (waiting.length > 0) {
+                const item = waiting.shift();
+                try {
+                    item.reject(new Error("Shutting down"));
+                } catch (_) {
+                    // ignore
+                }
+            }
+        };
+
+        return { requestMatch, stop };
+    })();
+
     const scheduleRejoin = (idx, delayMs = 1500) => {
         if (!opts.autoRejoin || shuttingDown || !(opts.api || opts.ws)) return;
         const slot = botSlots[idx];
@@ -525,25 +667,31 @@ async function main() {
         let joinToken = opts.token;
 
         if (!wsUrl) {
-            const headers = {};
-            if (opts.origin) headers.Origin = opts.origin;
-            if (opts.userAgent) headers["User-Agent"] = opts.userAgent;
+            if (usePureTeams) {
+                const ticket = await pureTeamQueue.requestMatch(slot.name);
+                wsUrl = ticket.wsUrl;
+                joinToken = ticket.joinToken;
+            } else {
+                const headers = {};
+                if (opts.origin) headers.Origin = opts.origin;
+                if (opts.userAgent) headers["User-Agent"] = opts.userAgent;
 
-            const res = await findGame(opts.api, {
-                region: opts.region,
-                zones: [opts.region],
-                version: PROTOCOL_VERSION,
-                playerCount: 1,
-                autoFill: true,
-                gameModeIdx: opts.mode,
-                turnstileToken: opts.turnstileToken || undefined,
-                headers,
-            });
-            if (res.type !== "success") {
-                throw new Error(`find_game_v2 failed: ${JSON.stringify(res)}`);
+                const res = await findGame(opts.api, {
+                    region: opts.region,
+                    zones: [opts.region],
+                    version: PROTOCOL_VERSION,
+                    playerCount: 1,
+                    autoFill: true,
+                    gameModeIdx: opts.mode,
+                    turnstileToken: opts.turnstileToken || undefined,
+                    headers,
+                });
+                if (res.type !== "success") {
+                    throw new Error(`find_game_v2 failed: ${JSON.stringify(res)}`);
+                }
+                wsUrl = res.res.urls[0];
+                joinToken = res.res.joinToken;
             }
-            wsUrl = res.res.urls[0];
-            joinToken = res.res.joinToken;
         }
 
         const botName = slot.name;
@@ -703,6 +851,7 @@ async function main() {
     const shutdown = async () => {
         if (shuttingDown) return;
         shuttingDown = true;
+        pureTeamQueue.stop();
         if (statsTimer) clearInterval(statsTimer);
         for (let i = 0; i < botSlots.length; i++) {
             if (botSlots[i].rejoinTimer) {
@@ -727,14 +876,26 @@ async function main() {
     process.on("SIGINT", shutdown);
     process.on("SIGTERM", shutdown);
 
-    for (let i = 0; i < opts.count; i++) {
+    const spawnSingleWithHandling = async (i) => {
         try {
             await spawnSlot(i);
+            return null;
         } catch (err) {
             botSlots[i].status = "FAILED";
             botSlots[i].error = err.message;
             emitLog("error", `Failed spawning bot #${i + 1}: ${err.message}`);
-            if (i === 0 && !opts.mock && err.message && err.message.indexOf("ECONNREFUSED") !== -1) {
+            return err;
+        }
+    };
+
+    if (usePureTeams) {
+        for (let start = 0; start < opts.count && !shuttingDown; start += teamSize) {
+            const end = Math.min(opts.count, start + teamSize);
+            const batchIndices = [];
+            for (let i = start; i < end; i++) batchIndices.push(i);
+            const errs = await Promise.all(batchIndices.map((idx) => spawnSingleWithHandling(idx)));
+            const firstErr = errs[0];
+            if (start === 0 && !opts.mock && firstErr && firstErr.message && firstErr.message.indexOf("ECONNREFUSED") !== -1) {
                 emitLog(
                     "error",
                     `Không có server Survev nào đang lắng nghe tại ${targetLabel}. Hãy chọn Mock Server (--mock) hoặc bật server local trong survev-master trước.`,
@@ -743,9 +904,25 @@ async function main() {
                 process.exitCode = 1;
                 return;
             }
+            if (end < opts.count) {
+                await sleep(Math.max(150, opts.joinDelay));
+            }
         }
-        if (i + 1 < opts.count && opts.joinDelay > 0) {
-            await sleep(opts.joinDelay);
+    } else {
+        for (let i = 0; i < opts.count; i++) {
+            const err = await spawnSingleWithHandling(i);
+            if (i === 0 && !opts.mock && err && err.message && err.message.indexOf("ECONNREFUSED") !== -1) {
+                emitLog(
+                    "error",
+                    `Không có server Survev nào đang lắng nghe tại ${targetLabel}. Hãy chọn Mock Server (--mock) hoặc bật server local trong survev-master trước.`,
+                );
+                if (statsTimer) clearInterval(statsTimer);
+                process.exitCode = 1;
+                return;
+            }
+            if (i + 1 < opts.count && opts.joinDelay > 0) {
+                await sleep(opts.joinDelay);
+            }
         }
     }
 

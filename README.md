@@ -186,6 +186,7 @@ Thả hỗn hợp Bot Thường (`NORL`) + Bot `RL` trên Solo hoặc xen kẽ S
 | Biến / Cờ | Công dụng |
 |---|---|
 | `--modes 0,2` / `all` | Train xen kẽ nhiều chế độ cùng lúc (`0`=Solo, `1`=Duo, `2`=Squad) |
+| `--pure-teams` / `--mixed-teams` | Tách team thuần Duo/Squad qua `/team_v2` (mặc định **BẬT**: RL không bao giờ chung team với Bot Thường) |
 | `--bots-per-worker 40` | Số bot tối đa mỗi process Node.js (`1..80`, tối đa tổng **240 bot** WS) |
 | `--rl-bc-record` | Chế độ ghi mẫu giáo viên NORL vào `models/bc_demos.jsonl` |
 | `--rl-bc-train` / `--rl-bc-epochs 20` | Train mồi Behavior Cloning từ `bc_demos.jsonl` ra `policy_weights.json` |
