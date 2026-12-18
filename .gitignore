@@ -1,4 +1,5 @@
 models/checkpoints/
+models/bc_demos.jsonl
 __pycache__/
 *.pyc
 *.pyo

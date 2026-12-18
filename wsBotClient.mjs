@@ -86,6 +86,7 @@ export class WsBotClient {
             latencyMs: this.pingMs,
             rlEnabled: opts.rlEnabled !== undefined ? !!opts.rlEnabled : true,
             rlTrain: !!opts.rlTrain,
+            rlBcRecord: !!opts.rlBcRecord,
             rlTrainerUrl: opts.rlTrainerUrl || "",
             rlBotId: opts.rlBotId || this.name,
             rlModel: opts.rlModel || null,
@@ -459,7 +460,7 @@ export class WsBotClient {
 
         const rlInfo = this.brain && typeof this.brain.getRlSummary === "function"
             ? this.brain.getRlSummary()
-            : { rlActive: false, rlVersion: 0, rlReward: 0, rlDamageDealt: 0, rlDamageTaken: 0, rlMults: null, rlTactical: null };
+            : { rlActive: false, rlVersion: 0, rlReward: 0, rlDamageDealt: 0, rlDamageTaken: 0, rlV3: null };
 
         return {
             name: this.name,
@@ -490,8 +491,7 @@ export class WsBotClient {
             rlReward: rlInfo.rlReward,
             rlDamageDealt: rlInfo.rlDamageDealt,
             rlDamageTaken: rlInfo.rlDamageTaken,
-            rlMults: rlInfo.rlMults,
-            rlTactical: rlInfo.rlTactical,
+            rlV3: rlInfo.rlV3,
             error: this.lastError,
         };
     }

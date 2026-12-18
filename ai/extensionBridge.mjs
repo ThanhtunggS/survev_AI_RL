@@ -4,7 +4,7 @@ import { math, sameLayer, v2 } from "../geom.mjs";
 import { GAME_CONFIG } from "../defsData.mjs";
 import { Constants, ObjectType } from "../protocol.mjs";
 import { createExtensionBotBrain } from "./extensionBrainFactory.mjs";
-import { RlBotController } from "./rlPolicy.mjs";
+import { RL_CMD_NAMES, RL_HEAL_NAMES, RlBotController } from "./rlPolicy.mjs";
 
 const VIEW_W = 1280;
 const VIEW_H = 720;
@@ -237,6 +237,7 @@ export class ExtensionBrainBridge {
         this.rlController = new RlBotController({
             enabled: opts.rlEnabled !== undefined ? !!opts.rlEnabled : true,
             train: !!opts.rlTrain,
+            bcRecord: !!opts.rlBcRecord,
             trainerUrl: opts.rlTrainerUrl || "",
             botId: opts.rlBotId || undefined,
             model: opts.rlModel || undefined,
@@ -295,35 +296,38 @@ export class ExtensionBrainBridge {
                 rlReward: 0,
                 rlDamageDealt: 0,
                 rlDamageTaken: 0,
-                rlMults: null,
-                rlTactical: null,
+                rlV3: null,
             };
         }
-        const tc = this.rlController.currentTactical;
+        const c = this.rlController.currentCmdObj || { cmd: 0, moveDx: 0, moveDy: 0, healMode: 0 };
         return {
             rlActive: !!this.rlController.enabled,
             rlVersion: this.rlController.model ? this.rlController.model.version : 0,
             rlReward: Number((this.rlController.episodeReward || 0).toFixed(2)),
             rlDamageDealt: Math.round(this.rlController.episodeDmgDealt || 0),
             rlDamageTaken: Math.round(this.rlController.episodeDmgTaken || 0),
-            rlMults: Array.isArray(this.rlController.currentMults)
-                ? this.rlController.currentMults.map((v) => Number(v.toFixed(2)))
-                : null,
-            rlTactical: tc
-                ? {
-                    active: !!tc.active,
-                    forwardBack: Number((tc.forwardBack || 0).toFixed(2)),
-                    leftRight: Number((tc.leftRight || 0).toFixed(2)),
-                    stepScale: Number((tc.stepScale ?? 0.5).toFixed(2)),
-                    healBias: Number((tc.healBias || 0).toFixed(2)),
-                }
-                : null,
+            rlV3: {
+                active: !!this.rlController.enabled,
+                bcRecord: !!this.rlController.bcRecord,
+                bcRecorded: this.rlController.bcRecordedCount || 0,
+                cmd: c.cmd | 0,
+                cmdName: RL_CMD_NAMES[c.cmd | 0] || "MOVE",
+                moveDx: Number((c.moveDx || 0).toFixed(2)),
+                moveDy: Number((c.moveDy || 0).toFixed(2)),
+                healMode: c.healMode | 0,
+                healName: RL_HEAL_NAMES[c.healMode | 0] || "AUTO",
+                inBunker: !!this.rlController.inBunker,
+            },
         };
     }
 
     dispose() {
         if (this.rlController) {
-            this.rlController.flush(true);
+            if (this.rlController.bcRecord) {
+                this.rlController.flushBc(true);
+            } else {
+                this.rlController.flush(true);
+            }
         }
         this.brain.dispose();
     }
@@ -615,6 +619,10 @@ export class ExtensionBrainBridge {
         }
 
         this.brain.tick(now);
+
+        if (this.rlController) {
+            this.rlController.afterTick(world, this.brain, now);
+        }
 
         const moveUp = !!this.inputMock.keys[87];
         const moveDown = !!this.inputMock.keys[83];

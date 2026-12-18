@@ -134,7 +134,7 @@ def validate_syntax_balance(code: str, label: str) -> bool:
     return ok
 
 
-def patch_rl_tactical_module(rel: str, code: str) -> str:
+def patch_rl_v3_modules(rel: str, code: str) -> str:
     if rel == "src/core/hooks.js":
         ping_old = "const SUPPORT_PING_TYPES = new Set(['ping_danger', 'ping_coming']);"
         assert ping_old in code, "Missing SUPPORT_PING_TYPES anchor"
@@ -144,243 +144,518 @@ def patch_rl_tactical_module(rel: str, code: str) -> str:
             1,
         )
 
-    elif rel == "src/ai/priorityMatrix.js":
-        rev_old = """  const noEnemiesAroundForRevive = !!(
-    !enemyHasDirectLOS &&
-    !ctx.tookRecentDamage &&
-    (!nearestSameFloorEnemy || nearestSameFloorEnemy.dist > 32) &&
-    (!nearestEnemy || nearestEnemy.dist > 26)
-  );"""
-        assert rev_old in code, "Missing noEnemiesAroundForRevive anchor"
-        rev_new = """  const noEnemiesAroundForRevive = !!(
-    !enemyHasDirectLOS &&
-    !ctx.tookRecentDamage &&
-    (!nearestSameFloorEnemy || nearestSameFloorEnemy.dist > 18) &&
-    (!nearestEnemy || nearestEnemy.dist > 16)
-  );"""
-        code = code.replace(rev_old, rev_new, 1)
+    elif rel == "src/ai/brain.js":
+        tgt_anchor = "function updateAllAutomaticTargeting(sense, enemies, now = performance.now()) {"
+        assert tgt_anchor in code, "Missing updateAllAutomaticTargeting anchor"
+        helper_fn = """function rlExtractBoxBounds(b) {
+  const bnd = b && (b.bounds || b.boundingBox || b.collider);
+  if (!bnd) return null;
+  if (bnd.min && bnd.max) return bnd;
+  if (typeof bnd.minX === 'number') {
+    return { min: { x: bnd.minX, y: bnd.minY }, max: { x: bnd.maxX, y: bnd.maxY } };
+  }
+  return null;
+}
 
-        rev_em_old = """          priority: scored.priority,
-          isSurvivalEmergency: !!sense.isReviving,
-          label: sense.isReviving ? 'REVIVING TEAMMATE' : 'REVIVE TEAMMATE',"""
-        assert rev_em_old in code, "Missing CAT_23 isSurvivalEmergency anchor"
-        rev_em_new = """          priority: scored.priority,
-          isSurvivalEmergency: !!sense.isReviving,
-          isTeamReviveUrgent: true,
-          label: sense.isReviving ? 'REVIVING TEAMMATE' : 'REVIVE TEAMMATE',"""
-        code = code.replace(rev_em_old, rev_em_new, 1)
+function buildRlV3Candidates(ctx, preEval) {
+  const localPos = ctx.localPos;
+  const playerLayer = ctx.playerLayer || 0;
+  const sense = ctx.sense;
+  const now = ctx.now;
+  const maxRange = 48.0;
 
-        retreat_old = """  const combatRisk = usComputeCombatRisk(enemies, localPos, playerLayer, checkBulletObstacleIntersection);
-  if (!config.allAutoHealRetreat) {
-    pmRetreatLatched = false;
-    pmRetreatLatchedAt = 0;
-  } else {
-    const hasThreat = !!(nearestSameFloorEnemy || nearestEnemy);
-    if (
-      hasThreat &&
-      (
-        sense.hpPercent <= combatRisk.retreatEnterHp ||
-        (sense.hpPercent <= combatRisk.retreatDmgEnterHp && ctx.tookRecentDamage)
-      )
-    ) {
-      pmRetreatLatched = true;
-      if (!pmRetreatLatchedAt) pmRetreatLatchedAt = now;
-    } else if (
-      (sense.hpPercent >= combatRisk.retreatExitHp && combatRisk.threatCount < 2) ||
-      (sense.hpPercent >= 96 && !ctx.tookRecentDamage && combatRisk.losCount === 0) ||
-      (!nearestSameFloorEnemy && !ctx.tookRecentDamage) ||
-      (nearestThreatDist > 46 && (now - pmRetreatLatchedAt) >= 2200)
-    ) {
-      pmRetreatLatched = false;
-      pmRetreatLatchedAt = 0;
+  // 1. Top-6 Loot Candidates
+  const lootRaw = [];
+  const allLoots = Array.isArray(ctx.allLoots) ? ctx.allLoots : [];
+  for (let i = 0; i < allLoots.length; i++) {
+    const l = allLoots[i];
+    if (!l || !l.active || !l.pos) continue;
+    const key = `loot_${l.__id}`;
+    if (wmIsUnreachable(key, now)) continue;
+    if (!sense.gas?.inGas && !wmIsPointSafeFromGas(l.pos, sense.gas, 4.0)) continue;
+    const d = Math.hypot(l.pos.x - localPos.x, l.pos.y - localPos.y);
+    if (d > maxRange) continue;
+    const ev = pmEvalGroundLoot(l, sense, localPos, ctx.nearestEnemyDist, allLoots, now);
+    if (!ev || ev.rawDeltaV <= 0) continue;
+    const layer = typeof l.layer === 'number' ? l.layer : 0;
+    const diffFloor = !isSameLayer(layer, playerLayer);
+    const blocked = diffFloor ? 1 : (d > 2.8 && checkBulletObstacleIntersection(localPos, l.pos, playerLayer) ? 1 : 0);
+    const val = (ev.rawDeltaV * ev.weight) * (1 / (1 + (d + (blocked ? 6 : 0)) / 36));
+    lootRaw.push({
+      id: l.__id,
+      key,
+      cat: ev.cat,
+      lootRef: l,
+      ev,
+      pos: { x: l.pos.x, y: l.pos.y },
+      layer,
+      isSameFloor: !diffFloor,
+      dx: (l.pos.x - localPos.x) / maxRange,
+      dy: (l.pos.y - localPos.y) / maxRange,
+      dist: d,
+      scoreNorm: clamp((ev.rawDeltaV * ev.weight) / 220, 0, 1),
+      blocked,
+      equipSlotBeforeLoot: ev.equipSlotBeforeLoot ?? null,
+      label: ev.label || 'LOOT',
+      modeLabel: ev.cat === 'CAT_07' || ev.cat === 'CAT_08' ? 'MEDS' : 'LOOTING',
+      _sortScore: val,
+    });
+  }
+  lootRaw.sort((a, b) => b._sortScore - a._sortScore);
+  const lootSlots = lootRaw.slice(0, 6);
+
+  // 2. Top-4 Break / Puzzle / Airdrop-Unlock Candidates
+  const breakRaw = [];
+  const obsList = Array.isArray(ctx.obstacles) ? ctx.obstacles : [];
+  for (let i = 0; i < obsList.length; i++) {
+    const o = obsList[i];
+    if (!o || !o.active || o.dead || !o.pos) continue;
+    const d = Math.hypot(o.pos.x - localPos.x, o.pos.y - localPos.y);
+    if (d > maxRange) continue;
+    const layer = typeof o.layer === 'number' ? o.layer : 0;
+    const diffFloor = !isSameLayer(layer, playerLayer);
+    let kind = null;
+    let key = null;
+    let rawVal = 0;
+    let subKind = '';
+    let adState = null;
+
+    const adUnlock = usIsAirdropUnlockObstacle(o);
+    if (adUnlock) {
+      kind = 'airdrop_unlock';
+      key = `ad_unlock_${o.__id}`;
+      rawVal = 115;
+      adState = adUnlock;
+    } else if (o.isButton && o.button && o.button.canUse && !o.button.onOff) {
+      kind = 'puzzle';
+      key = `puzzle_${o.__id}`;
+      rawVal = 78;
+    } else if (canMeleeBreakObstacle(o)) {
+      const cMeta = usClassifyContainer(o);
+      if (cMeta && cMeta.baseScore > 0) {
+        kind = 'container';
+        key = `obs_${o.__id}`;
+        rawVal = cMeta.baseScore;
+        subKind = cMeta.kind;
+      }
+    }
+    if (!kind || !key) continue;
+    if (wmIsUnreachable(key, now)) continue;
+    if (!sense.gas?.inGas && !wmIsPointSafeFromGas(o.pos, sense.gas, 5.0)) continue;
+    const blocked = diffFloor ? 1 : (d > 3.5 && checkBulletObstacleIntersection(localPos, o.pos, playerLayer, o) ? 1 : 0);
+    const val = rawVal * (1 / (1 + (d + (blocked ? 6 : 0)) / 32));
+    breakRaw.push({
+      id: o.__id,
+      key,
+      kind,
+      subKind,
+      adState,
+      obsRef: o,
+      pos: { x: o.pos.x, y: o.pos.y },
+      layer,
+      isSameFloor: !diffFloor,
+      dx: (o.pos.x - localPos.x) / maxRange,
+      dy: (o.pos.y - localPos.y) / maxRange,
+      dist: d,
+      valueNorm: clamp(rawVal / 120, 0, 1),
+      blocked,
+      label: kind === 'airdrop_unlock' ? 'OPEN AIRDROP' : (kind === 'puzzle' ? 'PUZZLE' : `BREAK ${String(o.type || 'CRATE').toUpperCase()}`),
+      modeLabel: kind === 'airdrop_unlock' ? 'AIRDROP' : (kind === 'puzzle' ? 'PUZZLE' : 'FARMING'),
+      _sortScore: val,
+    });
+  }
+  breakRaw.sort((a, b) => b._sortScore - a._sortScore);
+  const breakSlots = breakRaw.slice(0, 4);
+
+  // 3. Exit / Underground Bunker Stairs Escape Candidate
+  let exitStop = wmUpdateAndGetBuildingEscape(ctx);
+  const inBunker = (playerLayer & 1) === 1 || playerLayer >= 2;
+  let insideAnyBuilding = inBunker;
+  if (!exitStop) {
+    const blds = Array.isArray(ctx.buildings) ? ctx.buildings : [];
+    let curBld = null;
+    for (let i = 0; i < blds.length; i++) {
+      const b = blds[i];
+      if (!b || b.dead) continue;
+      const bnd = rlExtractBoxBounds(b);
+      if (!bnd) continue;
+      if (localPos.x >= bnd.min.x - 0.5 && localPos.x <= bnd.max.x + 0.5 && localPos.y >= bnd.min.y - 0.5 && localPos.y <= bnd.max.y + 0.5) {
+        curBld = b;
+        insideAnyBuilding = true;
+        break;
+      }
+    }
+    if (inBunker || curBld) {
+      const safeC = sense.gas?.safeCenter || { x: (sense.map?.width || 512) * 0.5, y: (sense.map?.height || 512) * 0.5 };
+      const ang = Math.atan2(safeC.y - localPos.y, safeC.x - localPos.x);
+      const mapW = sense.map?.width || 512;
+      const mapH = sense.map?.height || 512;
+      const outPos = {
+        x: clamp(localPos.x + Math.cos(ang) * 24, 10, mapW - 10),
+        y: clamp(localPos.y + Math.sin(ang) * 24, 10, mapH - 10),
+      };
+      exitStop = {
+        key: curBld ? `exit_bld_${curBld.__id}` : 'exit_bunker_surface',
+        pos: outPos,
+        layer: 0,
+        escapeWaypoints: null,
+        forcedByStuck: false,
+        buildingType: curBld?.type || 'bunker',
+      };
+    }
+  }
+  const exitInfo = exitStop && exitStop.pos
+    ? {
+        hasExit: true,
+        inBunkerOrBuilding: insideAnyBuilding || inBunker || !!exitStop.forcedByStuck,
+        dx: clamp((exitStop.pos.x - localPos.x) / maxRange, -1, 1),
+        dy: clamp((exitStop.pos.y - localPos.y) / maxRange, -1, 1),
+        distNorm: clamp(Math.hypot(exitStop.pos.x - localPos.x, exitStop.pos.y - localPos.y) / maxRange, 0, 1),
+        stop: {
+          key: exitStop.key,
+          cat: 'CAT_17',
+          kind: 'escape_building',
+          pos: { x: exitStop.pos.x, y: exitStop.pos.y },
+          layer: typeof exitStop.layer === 'number' ? exitStop.layer : 0,
+          escapeWaypoints: exitStop.escapeWaypoints || null,
+          forcedByStuck: !!exitStop.forcedByStuck,
+          isSameFloor: isSameLayer(typeof exitStop.layer === 'number' ? exitStop.layer : 0, playerLayer),
+          priority: 85,
+          label: 'RL EXIT / STAIRS',
+          modeLabel: 'EXIT',
+        },
+      }
+    : { hasExit: false, inBunkerOrBuilding: inBunker, dx: 0, dy: 0, distNorm: 0, stop: null };
+
+  // 4. Team Revive / Ping Support Candidate
+  const { downedTeammates } = wmCollectTeammates(sense.player, localPos, playerLayer);
+  let teamStop = null;
+  let isRevive = false;
+  for (let i = 0; i < downedTeammates.length; i++) {
+    const tm = downedTeammates[i];
+    if (!tm || !tm.pos) continue;
+    if (tm.actionType === 4 && !sense.isReviving) continue;
+    const tKey = `revive_${tm.id}`;
+    if (wmIsUnreachable(tKey, now)) continue;
+    teamStop = {
+      key: tKey,
+      cat: 'CAT_23',
+      kind: 'revive_teammate',
+      teammateId: tm.id,
+      pos: { x: tm.pos.x, y: tm.pos.y },
+      layer: tm.layer,
+      dist: tm.dist,
+      priority: 120,
+      label: sense.isReviving ? 'REVIVING TEAMMATE' : 'RL REVIVE',
+      modeLabel: sense.isReviving ? 'REVIVING' : 'REVIVE',
+    };
+    isRevive = true;
+    break;
+  }
+  if (!teamStop) {
+    const teamPings = getActiveTeamPings(sense.player?.__id, now, 14000);
+    for (let i = 0; i < teamPings.length; i++) {
+      const ping = teamPings[i];
+      if (!ping || !ping.pos) continue;
+      const pKey = `ping_${ping.id}`;
+      if (wmIsPingHandled(pKey, now, ping.pos) || wmIsUnreachable(pKey, now)) continue;
+      teamStop = {
+        key: pKey,
+        cat: 'CAT_24',
+        kind: 'team_ping_support',
+        pingType: ping.type,
+        pingKey: pKey,
+        pos: { x: ping.pos.x, y: ping.pos.y },
+        layer: 0,
+        dist: Math.hypot(ping.pos.x - localPos.x, ping.pos.y - localPos.y),
+        priority: 95,
+        label: ping.type === 'ping_help' ? 'RL HELP PING' : 'RL SUPPORT PING',
+        modeLabel: 'SUPPORT',
+      };
+      break;
+    }
+  }
+  const teamInfo = teamStop
+    ? {
+        hasTeam: true,
+        isRevive,
+        dx: clamp((teamStop.pos.x - localPos.x) / 90, -1, 1),
+        dy: clamp((teamStop.pos.y - localPos.y) / 90, -1, 1),
+        distNorm: clamp((teamStop.dist || 0) / 90, 0, 1),
+        stop: teamStop,
+      }
+    : { hasTeam: false, isRevive: false, dx: 0, dy: 0, distNorm: 0, stop: null };
+
+  return {
+    lootSlots,
+    breakSlots,
+    exitInfo,
+    teamInfo,
+    inBunker,
+    inGas: !!sense.gas?.inGas,
+  };
+}
+
+function buildRlV3MoveOrder(ctx, preEval, v3Cand) {
+  const { sense, localPos, playerLayer, enemies, hazards } = ctx;
+  const mapW = sense.map?.width || 512;
+  const mapH = sense.map?.height || 512;
+
+  let enemyHasDirectLOS = false;
+  if (Array.isArray(enemies)) {
+    for (let i = 0; i < enemies.length; i++) {
+      const e = enemies[i];
+      if (!e || !e.sameLayer || e.isDowned || !e.pos || e.dist > 46) continue;
+      if (!checkBulletObstacleIntersection(e.pos, localPos, playerLayer)) {
+        enemyHasDirectLOS = true;
+        break;
+      }
     }
   }
 
-  const shouldConsiderRetreat = !!(
-    config.allAutoHealRetreat &&
-    (
-      pmRetreatLatched ||
-      (
-        (sense.hpPercent <= Math.max(55, combatRisk.retreatEnterHp + 6)) &&
-        ((nearestSameFloorEnemy && nearestSameFloorEnemy.dist < 48) || (ctx.tookRecentDamage && (nearestSameFloorEnemy || nearestEnemy)))
-      )
-    )
+  let activeStop = null;
+  if (sense.isDowned) {
+    const { aliveTeammates } = wmCollectTeammates(sense.player, localPos, playerLayer);
+    const cov = wmFindSafeRedCoverTowardTeammate(localPos, playerLayer, aliveTeammates[0] || null, enemies, sense, ctx.now);
+    const pos = cov && cov.pos ? cov.pos : (aliveTeammates[0]?.pos || localPos);
+    activeStop = {
+      key: 'rl_downed_crawl',
+      cat: 'CAT_22',
+      kind: 'downed_crawl',
+      pos: { x: pos.x, y: pos.y },
+      layer: cov && typeof cov.layer === 'number' ? cov.layer : playerLayer,
+      isSheltered: !!(cov && cov.isSheltered),
+      priority: 300,
+      label: 'DOWNED CRAWL',
+      modeLabel: 'DOWNED',
+    };
+  } else if (Array.isArray(hazards) && hazards.length > 0) {
+    const h = hazards[0];
+    const ang = Math.atan2(localPos.y - h.pos.y, localPos.x - h.pos.x);
+    activeStop = {
+      key: `rl_hazard_${h.id}`,
+      cat: 'CAT_14',
+      kind: 'hazard',
+      hazardId: h.id,
+      pos: { x: clamp(localPos.x + Math.cos(ang) * 14, 10, mapW - 10), y: clamp(localPos.y + Math.sin(ang) * 14, 10, mapH - 10) },
+      layer: playerLayer,
+      priority: 250,
+      label: 'DODGE GRENADE',
+      modeLabel: 'EVADE',
+    };
+  } else {
+    const cmd = rlCommander.cmd | 0;
+    const tid = rlCommander.targetEntityId || 0;
+    if (cmd >= 1 && cmd <= 6) {
+      let slot = tid ? v3Cand.lootSlots.find((s) => s.id === tid) : null;
+      if (!slot) slot = v3Cand.lootSlots[cmd - 1] || null;
+      if (slot && slot.lootRef && slot.lootRef.active) {
+        activeStop = {
+          key: slot.key,
+          cat: slot.cat,
+          kind: 'loot',
+          lootRef: slot.lootRef,
+          pos: { x: slot.pos.x, y: slot.pos.y },
+          layer: slot.layer,
+          equipSlotBeforeLoot: slot.equipSlotBeforeLoot,
+          priority: 80,
+          label: slot.label,
+          modeLabel: slot.modeLabel,
+        };
+      }
+    } else if (cmd >= 7 && cmd <= 10) {
+      let slot = tid ? v3Cand.breakSlots.find((s) => s.id === tid) : null;
+      if (!slot) slot = v3Cand.breakSlots[cmd - 7] || null;
+      if (slot && slot.obsRef && slot.obsRef.active && !slot.obsRef.dead) {
+        activeStop = {
+          key: slot.key,
+          cat: slot.kind === 'airdrop_unlock' ? 'CAT_21' : (slot.kind === 'puzzle' ? 'CAT_19' : 'CAT_10'),
+          kind: slot.kind,
+          subKind: slot.subKind,
+          adState: slot.adState,
+          obsRef: slot.obsRef,
+          pos: { x: slot.pos.x, y: slot.pos.y },
+          layer: slot.layer,
+          priority: 75,
+          label: slot.label,
+          modeLabel: slot.modeLabel,
+        };
+      }
+    } else if (cmd === 11) {
+      if (v3Cand.exitInfo && v3Cand.exitInfo.stop) {
+        activeStop = v3Cand.exitInfo.stop;
+      }
+    } else if (cmd === 12) {
+      if (v3Cand.teamInfo && v3Cand.teamInfo.stop) {
+        activeStop = v3Cand.teamInfo.stop;
+      }
+    }
+
+    if (!activeStop) {
+      const dx = rlCommander.moveDx || 0;
+      const dy = rlCommander.moveDy || 0;
+      const mag = Math.hypot(dx, dy);
+      const wantsMove = cmd === 0 && mag >= 0.08;
+      const stepDist = 32.0;
+      const targetPos = wantsMove
+        ? {
+            x: clamp(localPos.x + dx * stepDist, 8, Math.max(16, mapW - 8)),
+            y: clamp(localPos.y + dy * stepDist, 8, Math.max(16, mapH - 8)),
+          }
+        : { x: localPos.x, y: localPos.y };
+      activeStop = {
+        key: 'rl_move',
+        cat: 'RL_MOVE',
+        kind: 'rl_move',
+        pos: targetPos,
+        layer: playerLayer,
+        wantsMove,
+        ignoreGas: !!v3Cand.inGas,
+        priority: 70,
+        label: wantsMove ? 'RL MOVE' : 'RL HOLD',
+        modeLabel: enemyHasDirectLOS || (ctx.nearestEnemyDist < 50) ? 'COMBAT' : (v3Cand.inGas ? 'GAS' : 'MOVE'),
+      };
+    }
+  }
+
+  return {
+    activeStop,
+    modeLabel: activeStop?.modeLabel || 'IDLE',
+    goalLabel: activeStop?.label || '',
+    enemyHasDirectLOS,
+  };
+}
+
+function updateAllAutomaticTargeting(sense, enemies, now = performance.now()) {"""
+        code = code.replace(tgt_anchor, helper_fn, 1)
+
+        plan_old = """  const canReuseMatrix = !!(
+    brainCachedMatrix &&
+    (now - brainCachedMatrixAt) < 75 &&
+    ctx.hazards.length === 0 &&
+    brainLastHazardCount === 0 &&
+    ctx.outOfAmmoNeedRetreat === brainLastOutOfAmmo &&
+    !!shState.retaliating === brainLastShRetaliating &&
+    (shState.sparedCount || 0) === brainLastSparedCount &&
+    ctx.stickyKey !== null &&
+    ctx.stickyKey === brainLastStickyKey &&
+    !preEval.tookRecentDamage &&
+    !preEval.meleeOverrideActive &&
+    !sense.isDowned &&
+    !sense.isReviving &&
+    !sense.gas?.inGas
   );
-  if (shouldConsiderRetreat) {
-    const rEnemy = nearestSameFloorEnemy || nearestEnemy;
-    const baseRetreat = usGetRetreatScore(sense.hpPercent, combatRisk.riskScore);
-    const retreatRaw = pmRetreatLatched ? Math.max(baseRetreat, 82) : baseRetreat;
-    if (retreatRaw > 0 && rEnemy) {
-      const cov = wmFindTacticalCover(localPos, rEnemy.pos, playerLayer, sense, enemies);
-      if (cov && cov.pos) {
-        const key = 'combat_retreat';
-        const scored = pmScoreCandidate(retreatRaw, US_CATEGORY_WEIGHTS.CAT_12, 0, 0, US_CATEGORY_D0.CAT_12, key, stickyKey, 0);
-        if (scored) {
-          rankedGoals.push({
-            key,
-            cat: 'CAT_12',
-            kind: 'retreat',
-            pos: cov.pos,
-            hasCover: cov.hasCover,
-            isRedCover: !!cov.isRedCover,
-            threatPos: rEnemy.pos,
-            layer: playerLayer,
-            dist: Math.hypot(cov.pos.x - localPos.x, cov.pos.y - localPos.y),
-            rawDeltaV: retreatRaw,
-            weightedV: scored.weightedV,
-            priority: scored.priority,
-            isUrgentRetreat: pmRetreatLatched || sense.hpPercent <= combatRisk.retreatEnterHp + 6,
-            isSurvivalEmergency: pmRetreatLatched || sense.hpPercent <= combatRisk.retreatEnterHp || (sense.hpPercent <= combatRisk.retreatDmgEnterHp && !!ctx.tookRecentDamage),
-            label: combatRisk.threatCount >= 2 ? `COVER RETREAT (${combatRisk.threatCount}v1)` : 'RETREAT COVER',
-            modeLabel: 'RETREAT'
-          });
+
+  if (canReuseMatrix) {
+    const goals = brainCachedMatrix.rankedGoals || [];
+    for (let i = 0; i < goals.length; i++) {
+      const g = goals[i];
+      if (g && g.cat === 'CAT_11' && g.enemy && Array.isArray(effectiveEnemies)) {
+        const liveE = effectiveEnemies.find((e) => e.id === g.enemy.id);
+        if (liveE) {
+          g.enemy = liveE;
+          g.pos = { x: liveE.pos.x, y: liveE.pos.y };
+          g.dist = liveE.dist;
+          g.layer = liveE.layer;
+          g.isSameFloor = !!liveE.sameLayer;
         }
       }
     }
-  }"""
-        assert retreat_old in code, "Missing CAT_12 retreat block anchor"
-        retreat_new = """  const combatRisk = usComputeCombatRisk(enemies, localPos, playerLayer, checkBulletObstacleIntersection);
-  // RL Full Combat Autonomy: never hard-latch retreat or force survival-emergency hijack on CAT_12
-  pmRetreatLatched = false;
-  pmRetreatLatchedAt = 0;
+  } else {
+    brainCachedMatrix = pmBuildGoalPriorityMatrix(ctx, ctx.stickyKey);
+    brainCachedMatrixAt = now;
+    brainLastHazardCount = ctx.hazards.length;
+    brainLastOutOfAmmo = ctx.outOfAmmoNeedRetreat;
+    brainLastShRetaliating = !!shState.retaliating;
+    brainLastSparedCount = shState.sparedCount || 0;
+    brainLastStickyKey = ctx.stickyKey;
+  }
 
-  const shouldConsiderRetreat = !!(
-    config.allAutoHealRetreat &&
-    (nearestSameFloorEnemy || nearestEnemy) &&
-    (nearestThreatDist < 55 || ctx.tookRecentDamage)
-  );
-  if (shouldConsiderRetreat) {
-    const rEnemy = nearestSameFloorEnemy || nearestEnemy;
-    const baseRetreat = usGetRetreatScore(sense.hpPercent, combatRisk.riskScore);
-    const retreatRaw = Math.max(baseRetreat, sense.hpPercent <= 85 ? 30 : 18);
-    if (retreatRaw > 0 && rEnemy) {
-      const cov = wmFindTacticalCover(localPos, rEnemy.pos, playerLayer, sense, enemies);
-      const covPos = (cov && cov.pos) ? cov.pos : { x: localPos.x, y: localPos.y };
-      const key = 'combat_retreat';
-      const scored = pmScoreCandidate(retreatRaw, US_CATEGORY_WEIGHTS.CAT_12, 0, 0, US_CATEGORY_D0.CAT_12, key, stickyKey, 0);
-      if (scored) {
-        rankedGoals.push({
-          key,
-          cat: 'CAT_12',
-          kind: 'retreat',
-          pos: covPos,
-          hasCover: !!(cov && cov.hasCover),
-          isRedCover: !!(cov && cov.isRedCover),
-          threatPos: rEnemy.pos,
-          layer: playerLayer,
-          dist: Math.hypot(covPos.x - localPos.x, covPos.y - localPos.y),
-          rawDeltaV: retreatRaw,
-          weightedV: scored.weightedV,
-          priority: scored.priority,
-          isUrgentRetreat: false,
-          isSurvivalEmergency: false,
-          label: combatRisk.threatCount >= 2 ? `RL RETREAT (${combatRisk.threatCount}v1)` : 'RL RETREAT',
-          modeLabel: 'RETREAT'
-        });
+  const moveOrder = tpBuildMovementOrder(brainCachedMatrix, ctx);"""
+        assert plan_old in code, "Missing brainCachedMatrix/tpBuildMovementOrder block anchor"
+        plan_new = """  const v3Cand = buildRlV3Candidates(ctx, preEval);
+  state.lastV3Candidates = v3Cand;
+
+  let moveOrder;
+  if (rlCommander.active) {
+    moveOrder = buildRlV3MoveOrder(ctx, preEval, v3Cand);
+  } else {
+    const canReuseMatrix = !!(
+      brainCachedMatrix &&
+      (now - brainCachedMatrixAt) < 75 &&
+      ctx.hazards.length === 0 &&
+      brainLastHazardCount === 0 &&
+      ctx.outOfAmmoNeedRetreat === brainLastOutOfAmmo &&
+      !!shState.retaliating === brainLastShRetaliating &&
+      (shState.sparedCount || 0) === brainLastSparedCount &&
+      ctx.stickyKey !== null &&
+      ctx.stickyKey === brainLastStickyKey &&
+      !preEval.tookRecentDamage &&
+      !preEval.meleeOverrideActive &&
+      !sense.isDowned &&
+      !sense.isReviving &&
+      !sense.gas?.inGas
+    );
+
+    if (canReuseMatrix) {
+      const goals = brainCachedMatrix.rankedGoals || [];
+      for (let i = 0; i < goals.length; i++) {
+        const g = goals[i];
+        if (g && g.cat === 'CAT_11' && g.enemy && Array.isArray(effectiveEnemies)) {
+          const liveE = effectiveEnemies.find((e) => e.id === g.enemy.id);
+          if (liveE) {
+            g.enemy = liveE;
+            g.pos = { x: liveE.pos.x, y: liveE.pos.y };
+            g.dist = liveE.dist;
+            g.layer = liveE.layer;
+            g.isSameFloor = !!liveE.sameLayer;
+          }
+        }
       }
+    } else {
+      brainCachedMatrix = pmBuildGoalPriorityMatrix(ctx, ctx.stickyKey);
+      brainCachedMatrixAt = now;
+      brainLastHazardCount = ctx.hazards.length;
+      brainLastOutOfAmmo = ctx.outOfAmmoNeedRetreat;
+      brainLastShRetaliating = !!shState.retaliating;
+      brainLastSparedCount = shState.sparedCount || 0;
+      brainLastStickyKey = ctx.stickyKey;
     }
+
+    moveOrder = tpBuildMovementOrder(brainCachedMatrix, ctx);
+    state.lastTeacherMoveOrder = moveOrder;
   }"""
-        code = code.replace(retreat_old, retreat_new, 1)
-
-        oammo_old = """          isOutOfAmmoRetreat: true,
-          isSurvivalEmergency: true,"""
-        assert oammo_old in code, "Missing CAT_16 isOutOfAmmoRetreat anchor"
-        oammo_new = """          isOutOfAmmoRetreat: true,
-          isSurvivalEmergency: false,"""
-        code = code.replace(oammo_old, oammo_new, 1)
-
-    elif rel == "src/ai/tourPlanner.js":
-        tp_old = "      (!curEffective.isSurvivalEmergency && topGoal.isTeamPingSupport && !curEffective.isTeamPingSupport) ||"
-        assert tp_old in code, "Missing tourPlanner team ping preempt anchor"
-        tp_new = """      (!curEffective.isSurvivalEmergency && topGoal.isTeamPingSupport && !curEffective.isTeamPingSupport) ||
-      (!curEffective.isSurvivalEmergency && topGoal.isTeamReviveUrgent && !curEffective.isTeamReviveUrgent) ||"""
-        code = code.replace(tp_old, tp_new, 1)
+        code = code.replace(plan_old, plan_new, 1)
 
     elif rel == "src/ai/movementController.js":
         melee_old = "  if (!ctx.sense?.isDowned && !ctx.sense?.isReviving && preEval?.meleeOverrideActive && preEval?.meleeEnemy) {"
         assert melee_old in code, "Missing meleeOverrideActive anchor"
         code = code.replace(
             melee_old,
-            "  if (!ctx.sense?.isDowned && !ctx.sense?.isReviving && preEval?.meleeOverrideActive && preEval?.meleeEnemy && !(rlTacticalMove.active && combatInfo?.anyLoadedGun)) {",
+            "  if (!ctx.sense?.isDowned && !ctx.sense?.isReviving && preEval?.meleeOverrideActive && preEval?.meleeEnemy && !(rlCommander.active && combatInfo?.anyLoadedGun)) {",
             1,
         )
-        helper_anchor = "export function mcExecuteMovementOrder(moveOrder, ctx, preEval) {"
-        cleaned_anchor = "function mcExecuteMovementOrder(moveOrder, ctx, preEval) {"
-        assert cleaned_anchor in code, "Missing mcExecuteMovementOrder anchor"
-        helper_code = """function mcComputeRlEnemyFrameGoal(localPos, threatPos, mapW, mapH, maxStepDist) {
-  const fwd = rlTacticalMove.forwardBack || 0;
-  const lat = rlTacticalMove.leftRight || 0;
-  const mag = Math.hypot(fwd, lat);
-  const stepDist = clamp(rlTacticalMove.stepScale || 0, 0, 1) * maxStepDist;
-  if (stepDist < 2.0 || mag < 0.08 || !threatPos) {
-    return { wantsMove: false, pos: { x: localPos.x, y: localPos.y } };
-  }
-  const toEnemyAng = Math.atan2(threatPos.y - localPos.y, threatPos.x - localPos.x);
-  const nf = fwd / mag;
-  const nl = lat / mag;
-  const cosA = Math.cos(toEnemyAng);
-  const sinA = Math.sin(toEnemyAng);
-  const ux = nf * cosA - nl * sinA;
-  const uy = nf * sinA + nl * cosA;
-  return {
-    wantsMove: true,
-    pos: {
-      x: clamp(localPos.x + ux * stepDist, 8, Math.max(16, (mapW || 512) - 8)),
-      y: clamp(localPos.y + uy * stepDist, 8, Math.max(16, (mapH || 512) - 8)),
-    },
-  };
-}
 
-function mcExecuteMovementOrder(moveOrder, ctx, preEval) {"""
-        code = code.replace(cleaned_anchor, helper_code, 1)
-
-        retreat_wants = "    const wantsMove = exposed || dCover > 1.15 || nearestThreatD < 44;"
-        assert retreat_wants in code, "Missing retreat wantsMove anchor"
-        code = code.replace(retreat_wants, "    let wantsMove = exposed || dCover > 1.15 || nearestThreatD < 44;", 1)
-
-        retreat_end = "    state.allAutoGoalPos = moveGoal;\n    const nav = mcRunAStarMove(ctx, moveGoal, stop.key, ctx.playerLayer, null, wantsMove, false);"
-        assert retreat_end in code, "Missing retreat moveGoal anchor"
-        retreat_rl = """    const rlThreatRef = activeThreatPts[0] || stop.threatPos || ctx.nearestSameFloorEnemy?.pos || null;
-    if (rlTacticalMove.active && rlThreatRef) {
-      const rlGoal = mcComputeRlEnemyFrameGoal(
-        ctx.localPos,
-        rlThreatRef,
-        ctx.sense?.map?.width || 512,
-        ctx.sense?.map?.height || 512,
-        26.0
-      );
-      wantsMove = rlGoal.wantsMove;
-      moveGoal = rlGoal.pos;
-    }
-
-    state.allAutoGoalPos = moveGoal;
-    const nav = mcRunAStarMove(ctx, moveGoal, stop.key, ctx.playerLayer, null, wantsMove, false);"""
-        code = code.replace(retreat_end, retreat_rl, 1)
-
-        combat_old = """    if (!stop.isCriticalKill && hasClearLine && stop.isSameFloor !== false && activeGun && dist <= activeGun.range * 0.92) {"""
-        assert combat_old in code, "Missing combat strafe anchor"
-        combat_new = """    let wantsCombatMove = true;
-    if (rlTacticalMove.active && stop.isSameFloor !== false && dist <= 58) {
-      const rlGoal = mcComputeRlEnemyFrameGoal(
-        ctx.localPos,
-        stop.pos,
-        ctx.sense?.map?.width || 512,
-        ctx.sense?.map?.height || 512,
-        24.0
-      );
-      moveTarget = rlGoal.pos;
-      moveLayer = ctx.playerLayer;
-      wantsCombatMove = rlGoal.wantsMove;
-    } else if (!stop.isCriticalKill && hasClearLine && stop.isSameFloor !== false && activeGun && dist <= activeGun.range * 0.92) {"""
-        code = code.replace(combat_old, combat_new, 1)
-
-        combat_nav_old = "    const nav = mcRunAStarMove(ctx, moveTarget, stop.key, moveLayer, null, true, false);"
-        assert combat_nav_old in code, "Missing combat mcRunAStarMove anchor"
-        code = code.replace(
-            combat_nav_old,
-            "    const nav = mcRunAStarMove(ctx, moveTarget, stop.key, moveLayer, null, wantsCombatMove, false);",
-            1,
-        )
+        loot_anchor = "  } else if (stop.kind === 'loot') {"
+        assert loot_anchor in code, "Missing stop.kind === 'loot' anchor"
+        rl_move_branch = """  } else if (stop.kind === 'rl_move') {
+    const wantsMove = stop.wantsMove !== false;
+    const nav = mcRunAStarMove(ctx, stop.pos, stop.key || 'rl_move', stop.layer, null, wantsMove, !!stop.ignoreGas);
+    result = {
+      navAngle: nav.angle,
+      breachObstacle: nav.breachObstacle,
+      unreachable: !!nav.unreachable,
+      usingMeleeAssist: false,
+      meleeAngle: 0,
+      meleeDist: 999,
+      meleeReach: 3.25,
+      containerSurfDist: 999,
+      containerSurfAngle: 0,
+      containerWallBetween: true,
+      containerObs: null
+    };
+  } else if (stop.kind === 'loot') {"""
+        code = code.replace(loot_anchor, rl_move_branch, 1)
 
     elif rel == "src/ai/actionController.js":
         heal_old = """  const healBlocked = tookRecentDamage || now < acCancelHealUntil || enemyHasDirectLOS;
@@ -393,9 +668,9 @@ function mcExecuteMovementOrder(moveOrder, ctx, preEval) {"""
     }
     if (sense.hpPercent <= 84 && sense.items.bandage > 0 && (nearestThreatDist > 26 || inSafeRetreatCover)) {"""
         assert heal_old in code, "Missing PRIORITY 2 heal anchor"
-        heal_new = """  const rlHb = rlTacticalMove.active ? (rlTacticalMove.healBias || 0) : 0;
-  const rlForceHeal = !!(rlTacticalMove.active && rlHb > 0.35);
-  const rlSuppressHeal = !!(rlTacticalMove.active && rlHb < -0.35);
+        heal_new = """  const rlHealMode = rlCommander.active ? (rlCommander.healMode | 0) : 0;
+  const rlForceHeal = rlHealMode === 1;
+  const rlSuppressHeal = rlHealMode === 2;
   const healBlocked = rlSuppressHeal || tookRecentDamage || now < acCancelHealUntil || enemyHasDirectLOS;
   const inSafeRetreatCover = !!(
     !enemyHasDirectLOS &&
@@ -403,7 +678,7 @@ function mcExecuteMovementOrder(moveOrder, ctx, preEval) {"""
     ((activeStop && activeStop.cat === 'CAT_12' && activeStop.hasCover) || rlForceHeal)
   );
   if (!healBlocked) {
-    const hkHp = rlForceHeal ? 82 : 60;
+    const hkHp = rlForceHeal ? 85 : 60;
     const bdHp = rlForceHeal ? 95 : 84;
     if (sense.hpPercent <= hkHp && sense.items.healthkit > 0 && (rlForceHeal || nearestThreatDist > 34 || inSafeRetreatCover)) {
       if (aiUseConsumable('healthkit', now)) {
@@ -460,7 +735,7 @@ def main():
         included += 1
         cleaned = strip_module_syntax(raw)
         cleaned = patch_anti_jitter_module(rel, cleaned)
-        cleaned = patch_rl_tactical_module(rel, cleaned)
+        cleaned = patch_rl_v3_modules(rel, cleaned)
         chunks.append(f"\n// ==================== {rel} ====================\n{cleaned}\n")
 
     companion_chunks = []
@@ -558,73 +833,41 @@ window.__SURVEV_AIM_ASSIST_API__ = {
 """
 
     footer = """
-  const US_BASE_CATEGORY_WEIGHTS = Object.assign({}, US_CATEGORY_WEIGHTS);
-  const US_BASE_CATEGORY_D0 = Object.assign({}, US_CATEGORY_D0);
-
-  const rlTacticalMove = {
+  const rlCommander = {
     active: false,
-    forwardBack: 0,
-    leftRight: 0,
-    stepScale: 0.5,
-    healBias: 0,
+    cmd: 0,
+    moveDx: 0,
+    moveDy: 0,
+    healMode: 0,
+    targetEntityId: 0,
   };
 
-  function restoreBaseRlWeights() {
-    Object.assign(US_CATEGORY_WEIGHTS, US_BASE_CATEGORY_WEIGHTS);
-    Object.assign(US_CATEGORY_D0, US_BASE_CATEGORY_D0);
-    rlTacticalMove.active = false;
-    rlTacticalMove.forwardBack = 0;
-    rlTacticalMove.leftRight = 0;
-    rlTacticalMove.stepScale = 0.5;
-    rlTacticalMove.healBias = 0;
-  }
-
-  function applyRlControl(macroMults, tacticalCmd) {
-    Object.assign(US_CATEGORY_WEIGHTS, US_BASE_CATEGORY_WEIGHTS);
-    Object.assign(US_CATEGORY_D0, US_BASE_CATEGORY_D0);
-    if (macroMults && macroMults.length >= 14) {
-      const m = (idx) => {
-        const v = Number(macroMults[idx]);
-        return Number.isFinite(v) ? Math.max(0.25, Math.min(3.5, v)) : 1.0;
-      };
-      US_CATEGORY_WEIGHTS.CAT_11 = US_BASE_CATEGORY_WEIGHTS.CAT_11 * m(0);
-      US_CATEGORY_WEIGHTS.CAT_12 = US_BASE_CATEGORY_WEIGHTS.CAT_12 * m(1);
-      US_CATEGORY_WEIGHTS.CAT_16 = US_BASE_CATEGORY_WEIGHTS.CAT_16 * m(2);
-      US_CATEGORY_WEIGHTS.CAT_07 = US_BASE_CATEGORY_WEIGHTS.CAT_07 * m(3);
-      US_CATEGORY_WEIGHTS.CAT_07_BANDAGE = US_BASE_CATEGORY_WEIGHTS.CAT_07_BANDAGE * m(3);
-      US_CATEGORY_WEIGHTS.CAT_08 = US_BASE_CATEGORY_WEIGHTS.CAT_08 * m(4);
-      US_CATEGORY_WEIGHTS.CAT_01 = US_BASE_CATEGORY_WEIGHTS.CAT_01 * m(5);
-      US_CATEGORY_WEIGHTS.CAT_02 = US_BASE_CATEGORY_WEIGHTS.CAT_02 * m(5);
-      US_CATEGORY_WEIGHTS.CAT_03 = US_BASE_CATEGORY_WEIGHTS.CAT_03 * m(6);
-      US_CATEGORY_WEIGHTS.CAT_04 = US_BASE_CATEGORY_WEIGHTS.CAT_04 * m(7);
-      US_CATEGORY_WEIGHTS.CAT_05 = US_BASE_CATEGORY_WEIGHTS.CAT_05 * m(8);
-      US_CATEGORY_WEIGHTS.CAT_06 = US_BASE_CATEGORY_WEIGHTS.CAT_06 * m(8);
-      US_CATEGORY_WEIGHTS.CAT_10 = US_BASE_CATEGORY_WEIGHTS.CAT_10 * m(9);
-      US_CATEGORY_WEIGHTS.CAT_18 = US_BASE_CATEGORY_WEIGHTS.CAT_18 * m(9);
-      US_CATEGORY_WEIGHTS.CAT_19 = US_BASE_CATEGORY_WEIGHTS.CAT_19 * m(9);
-      US_CATEGORY_WEIGHTS.CAT_13 = US_BASE_CATEGORY_WEIGHTS.CAT_13 * m(10);
-      US_CATEGORY_WEIGHTS.CAT_21 = US_BASE_CATEGORY_WEIGHTS.CAT_21 * m(11);
-      US_CATEGORY_WEIGHTS.CAT_17 = US_BASE_CATEGORY_WEIGHTS.CAT_17 * m(12);
-      US_CATEGORY_WEIGHTS.CAT_20 = US_BASE_CATEGORY_WEIGHTS.CAT_20 * m(12);
-      US_CATEGORY_D0.CAT_11 = US_BASE_CATEGORY_D0.CAT_11 * m(13);
-    }
-    if (tacticalCmd && tacticalCmd.active) {
-      rlTacticalMove.active = true;
-      rlTacticalMove.forwardBack = Math.max(-1, Math.min(1, Number(tacticalCmd.forwardBack) || 0));
-      rlTacticalMove.leftRight = Math.max(-1, Math.min(1, Number(tacticalCmd.leftRight) || 0));
-      rlTacticalMove.stepScale = Math.max(0, Math.min(1, Number(tacticalCmd.stepScale) ?? 0.5));
-      rlTacticalMove.healBias = Math.max(-1, Math.min(1, Number(tacticalCmd.healBias) || 0));
-    } else {
-      rlTacticalMove.active = false;
-      rlTacticalMove.forwardBack = 0;
-      rlTacticalMove.leftRight = 0;
-      rlTacticalMove.stepScale = 0.5;
-      rlTacticalMove.healBias = 0;
+  function setRlCommanderEnabled(enabled) {
+    rlCommander.active = !!enabled;
+    if (!rlCommander.active) {
+      rlCommander.cmd = 0;
+      rlCommander.moveDx = 0;
+      rlCommander.moveDy = 0;
+      rlCommander.healMode = 0;
+      rlCommander.targetEntityId = 0;
     }
   }
 
-  function applyRlMultipliers(mults) {
-    applyRlControl(mults, null);
+  function applyRlV3Command(cmdObj) {
+    if (!cmdObj) {
+      setRlCommanderEnabled(false);
+      return;
+    }
+    rlCommander.active = true;
+    rlCommander.cmd = Math.max(0, Math.min(12, cmdObj.cmd | 0));
+    rlCommander.moveDx = Math.max(-1, Math.min(1, Number(cmdObj.moveDx) || 0));
+    rlCommander.moveDy = Math.max(-1, Math.min(1, Number(cmdObj.moveDy) || 0));
+    rlCommander.healMode = Math.max(0, Math.min(2, cmdObj.healMode | 0));
+    rlCommander.targetEntityId = cmdObj.targetEntityId || 0;
+  }
+
+  function getRlV3Candidates() {
+    return state.lastV3Candidates || null;
   }
 
   function drainRaf(now) {
@@ -647,10 +890,11 @@ window.__SURVEV_AIM_ASSIST_API__ = {
     saveConfig,
     setCombatMode,
     shSetHunterMode,
-    applyRlControl,
-    applyRlMultipliers,
+    setRlCommanderEnabled,
+    applyRlV3Command,
+    getRlV3Candidates,
     reset() {
-      restoreBaseRlWeights();
+      setRlCommanderEnabled(false);
       resetObstacleCache();
       resetKinematicsState();
       resetAimControllerState();

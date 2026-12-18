@@ -64,6 +64,7 @@ Options:
   --user-agent <str>      Custom User-Agent header cho WebSocket handshake
   --rl-policy <path>      Đường dẫn policy_weights.json (mặc định ./models/policy_weights.json)
   --rl-train              Bật chế độ huấn luyện RL (khám phá ngẫu nhiên + gửi dữ liệu về trainer)
+  --rl-bc-record          Ghi dữ liệu mẫu Behavior Cloning từ giáo viên NORL gửi về /bc_batch
   --rl-trainer <url>      URL PPO Trainer HTTP (vd http://127.0.0.1:8765)
   --rl-disabled           Tắt điều chỉnh RL (dùng trọng số cố định 1.0x)
   --ws-impl <mode>        WebSocket transport: integrated | native (mặc định: "integrated")
@@ -103,6 +104,7 @@ function parseArgs(argv) {
         userAgent: "",
         rlPolicy: DEFAULT_RL_POLICY_PATH,
         rlTrain: false,
+        rlBcRecord: false,
         rlTrainer: "",
         rlDisabled: false,
         wsImpl: "integrated",
@@ -152,6 +154,7 @@ function parseArgs(argv) {
             case "--user-agent": opts.userAgent = next() || ""; break;
             case "--rl-policy": opts.rlPolicy = next() || DEFAULT_RL_POLICY_PATH; break;
             case "--rl-train": opts.rlTrain = true; break;
+            case "--rl-bc-record": opts.rlBcRecord = true; break;
             case "--rl-trainer": opts.rlTrainer = next() || ""; break;
             case "--rl-disabled": opts.rlDisabled = true; break;
             case "--ws-impl": opts.wsImpl = next() || "integrated"; break;
@@ -557,6 +560,7 @@ async function main() {
             spareNames: opts.spare,
             rlEnabled: !opts.rlDisabled,
             rlTrain: opts.rlTrain,
+            rlBcRecord: opts.rlBcRecord,
             rlTrainerUrl: opts.rlTrainer,
             rlBotId,
             rlModel: sharedRlModel,

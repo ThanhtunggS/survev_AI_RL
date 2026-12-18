@@ -1,5 +1,5 @@
-// Pure-JS Hierarchical RL V2 Policy (OBS=76 with 16-Ray Lidar -> MLP 256 -> 128 -> ACT=18),
-// Contextual Action Masking, Dense+Tactical Reward Tracker, and Async Trajectory Reporter.
+// Pure-JS Hierarchical RL V3 Policy (OBS=132 -> Hybrid CMD(13) + MOVE(2) + HEAL(3) + CRITIC(1)),
+// Contextual Action Masking, Behavior Cloning Teacher Recorder, Dense+Tactical Reward Tracker.
 // Zero external dependencies (Node.js built-ins only).
 
 import fs from "fs";
@@ -15,37 +15,29 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const DEFAULT_RL_POLICY_PATH = path.resolve(__dirname, "..", "models", "policy_weights.json");
-export const RL_OBS_DIM = 76;
-export const RL_MACRO_DIM = 14;
-export const RL_TACT_DIM = 4;
-export const RL_ACT_DIM = RL_MACRO_DIM + RL_TACT_DIM;
-export const RL_ACTION_CLAMP = 1.2;
+export const RL_SCHEMA_VERSION = 3;
+export const RL_OBS_DIM = 132;
+export const RL_CMD_DIM = 13;
+export const RL_MOVE_DIM = 2;
+export const RL_HEAL_DIM = 3;
 
-export const RL_MACRO_NAMES = [
-    "combatEngage",
-    "combatRetreat",
-    "outOfAmmoRetreat",
-    "healPriority",
-    "boostPriority",
-    "lootGun",
-    "lootAmmo",
-    "lootArmor",
-    "lootScopePack",
-    "farmContainer",
-    "gasRotate",
-    "airdrop",
-    "explore",
-    "engageRangeD0",
+export const RL_CMD_NAMES = [
+    "MOVE",
+    "LOOT_0",
+    "LOOT_1",
+    "LOOT_2",
+    "LOOT_3",
+    "LOOT_4",
+    "LOOT_5",
+    "BREAK_0",
+    "BREAK_1",
+    "BREAK_2",
+    "BREAK_3",
+    "EXIT",
+    "TEAM",
 ];
 
-export const RL_TACT_NAMES = [
-    "tactForwardBack",
-    "tactLeftRight",
-    "tactStepScale",
-    "tactHealBias",
-];
-
-export const RL_ACTION_NAMES = [...RL_MACRO_NAMES, ...RL_TACT_NAMES];
+export const RL_HEAL_NAMES = ["AUTO", "HEAL", "NO_HEAL"];
 
 const LOG_2PI = Math.log(2 * Math.PI);
 const LIDAR_RAYS = 16;
@@ -65,15 +57,6 @@ const GUN_TIER_FALLBACK = {
 
 function sanitizeNum(v, fallback = 0) {
     return typeof v === "number" && Number.isFinite(v) ? v : fallback;
-}
-
-function sigmoid(x) {
-    if (x >= 0) {
-        const z = Math.exp(-x);
-        return 1 / (1 + z);
-    }
-    const z = Math.exp(x);
-    return z / (1 + z);
 }
 
 function linearVec(x, w, b) {
@@ -113,6 +96,65 @@ function layerNormTanh(x, gamma, beta, eps = 1e-5) {
     return out;
 }
 
+function maskedSoftmax(logits, mask = null) {
+    const n = logits.length;
+    let maxVal = -Infinity;
+    for (let i = 0; i < n; i++) {
+        if (mask && mask[i] <= 0.5) continue;
+        if (logits[i] > maxVal) maxVal = logits[i];
+    }
+    if (!Number.isFinite(maxVal)) {
+        const out = new Array(n).fill(0);
+        out[0] = 1.0;
+        return out;
+    }
+    const probs = new Array(n);
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        if (mask && mask[i] <= 0.5) {
+            probs[i] = 0;
+        } else {
+            const p = Math.exp(logits[i] - maxVal);
+            probs[i] = p;
+            sum += p;
+        }
+    }
+    if (sum <= 0) {
+        probs.fill(0);
+        probs[0] = 1.0;
+        return probs;
+    }
+    for (let i = 0; i < n; i++) probs[i] /= sum;
+    return probs;
+}
+
+function sampleCategorical(probs) {
+    let r = Math.random();
+    let bestIdx = 0;
+    let bestP = -1;
+    for (let i = 0; i < probs.length; i++) {
+        if (probs[i] > bestP) {
+            bestP = probs[i];
+            bestIdx = i;
+        }
+        r -= probs[i];
+        if (r <= 0 && probs[i] > 0) return i;
+    }
+    return bestIdx;
+}
+
+function argmaxCategorical(probs) {
+    let bestIdx = 0;
+    let bestP = -Infinity;
+    for (let i = 0; i < probs.length; i++) {
+        if (probs[i] > bestP) {
+            bestP = probs[i];
+            bestIdx = i;
+        }
+    }
+    return bestIdx;
+}
+
 function gaussianNoise() {
     let u1 = 0;
     while (u1 <= 1e-12) u1 = Math.random();
@@ -136,11 +178,18 @@ function scoreScope(sc) {
     }
 }
 
-export function buildActionMask(obs) {
-    const mask = new Array(RL_ACT_DIM);
-    for (let i = 0; i < RL_MACRO_DIM; i++) mask[i] = 1.0;
-    const inCombat = obs && obs[75] > 0.5 ? 1.0 : 0.0;
-    for (let i = RL_MACRO_DIM; i < RL_ACT_DIM; i++) mask[i] = inCombat;
+export function buildValidCmdMask(obs) {
+    const mask = new Array(RL_CMD_DIM).fill(0.0);
+    mask[0] = 1.0; // MOVE always valid
+    if (!obs || obs.length < RL_OBS_DIM) return mask;
+    for (let k = 0; k < 6; k++) {
+        mask[1 + k] = obs[42 + k * 5] > 0.5 ? 1.0 : 0.0;
+    }
+    for (let k = 0; k < 4; k++) {
+        mask[7 + k] = obs[72 + k * 5] > 0.5 ? 1.0 : 0.0;
+    }
+    mask[11] = obs[92] > 0.5 ? 1.0 : 0.0; // EXIT
+    mask[12] = obs[96] > 0.5 ? 1.0 : 0.0; // TEAM
     return mask;
 }
 
@@ -157,387 +206,383 @@ export class RlPolicyModel {
 
     _validateWeights(w) {
         if (!w || typeof w !== "object") return false;
-        if (w.obsDim !== RL_OBS_DIM || w.actDim !== RL_ACT_DIM) return false;
+        if (w.schemaVersion !== RL_SCHEMA_VERSION || w.obsDim !== RL_OBS_DIM || w.cmdDim !== RL_CMD_DIM) {
+            return false;
+        }
         if (!Array.isArray(w.obsMean) || w.obsMean.length !== RL_OBS_DIM) return false;
         if (!Array.isArray(w.obsStd) || w.obsStd.length !== RL_OBS_DIM) return false;
         if (!Array.isArray(w.fc1W) || !Array.isArray(w.fc1B) || !Array.isArray(w.ln1W) || !Array.isArray(w.ln1B)) return false;
         if (!Array.isArray(w.fc2W) || !Array.isArray(w.fc2B) || !Array.isArray(w.ln2W) || !Array.isArray(w.ln2B)) return false;
-        if (!Array.isArray(w.actorW) || !Array.isArray(w.actorB) || !Array.isArray(w.criticW) || !Array.isArray(w.criticB)) return false;
-        if (!Array.isArray(w.logStd) || w.logStd.length !== RL_ACT_DIM) return false;
+        if (!Array.isArray(w.cmdW) || !Array.isArray(w.cmdB) || w.cmdB.length !== RL_CMD_DIM) return false;
+        if (!Array.isArray(w.moveW) || !Array.isArray(w.moveB) || w.moveB.length !== RL_MOVE_DIM) return false;
+        if (!Array.isArray(w.moveLogStd) || w.moveLogStd.length !== RL_MOVE_DIM) return false;
+        if (!Array.isArray(w.healW) || !Array.isArray(w.healB) || w.healB.length !== RL_HEAL_DIM) return false;
+        if (!Array.isArray(w.criticW) || !Array.isArray(w.criticB)) return false;
         return true;
     }
 
-    loadFromDisk(silent = false) {
+    loadFromDisk(force = false) {
+        const now = Date.now();
+        if (!force && now - this.lastCheckAt < this.reloadIntervalMs) {
+            return false;
+        }
+        this.lastCheckAt = now;
         try {
-            if (!this.policyPath || !fs.existsSync(this.policyPath)) {
+            if (!fs.existsSync(this.policyPath)) {
                 return false;
             }
             const stat = fs.statSync(this.policyPath);
-            if (stat.mtimeMs === this.lastMtimeMs && this.weights) {
+            if (!force && stat.mtimeMs <= this.lastMtimeMs) {
                 return false;
             }
-            const raw = fs.readFileSync(this.policyPath, "utf-8");
+            const raw = fs.readFileSync(this.policyPath, "utf8");
             const parsed = JSON.parse(raw);
             if (!this._validateWeights(parsed)) {
                 return false;
             }
             this.weights = parsed;
+            this.version = parsed.version || 0;
             this.lastMtimeMs = stat.mtimeMs;
-            this.version = typeof parsed.version === "number" ? parsed.version : 0;
             return true;
-        } catch (err) {
-            if (!silent && typeof console !== "undefined") {
-                console.error(`[RL] Failed reading policy weights: ${err.message}`);
-            }
+        } catch (_) {
             return false;
         }
     }
 
     maybeReload() {
-        const wallNow = Date.now();
-        if (wallNow - this.lastCheckAt < this.reloadIntervalMs) return false;
-        this.lastCheckAt = wallNow;
-        return this.loadFromDisk(true);
+        return this.loadFromDisk(false);
+    }
+
+    normalizeObs(obs) {
+        const w = this.weights;
+        const out = new Float64Array(RL_OBS_DIM);
+        if (!w) {
+            for (let i = 0; i < RL_OBS_DIM; i++) out[i] = sanitizeNum(obs[i], 0);
+            return out;
+        }
+        const mean = w.obsMean;
+        const std = w.obsStd;
+        for (let i = 0; i < RL_OBS_DIM; i++) {
+            const val = sanitizeNum(obs[i], 0);
+            const s = Math.max(1e-3, sanitizeNum(std[i], 1));
+            out[i] = clamp((val - sanitizeNum(mean[i], 0)) / s, -5.0, 5.0);
+        }
+        return out;
     }
 
     forward(obs) {
         const w = this.weights;
         if (!w) {
-            const defLogStd = new Array(RL_ACT_DIM);
-            for (let i = 0; i < RL_MACRO_DIM; i++) defLogStd[i] = -1.2;
-            for (let i = RL_MACRO_DIM; i < RL_ACT_DIM; i++) defLogStd[i] = -0.9;
             return {
-                mu: new Array(RL_ACT_DIM).fill(0),
+                cmdLogits: new Array(RL_CMD_DIM).fill(0),
+                moveMu: new Array(RL_MOVE_DIM).fill(0),
+                moveLogStd: new Array(RL_MOVE_DIM).fill(-0.7),
+                healLogits: new Array(RL_HEAL_DIM).fill(0),
                 value: 0,
-                logStd: defLogStd,
             };
         }
-
-        const x = new Float64Array(RL_OBS_DIM);
-        for (let i = 0; i < RL_OBS_DIM; i++) {
-            const raw = sanitizeNum(obs[i], 0);
-            const std = Math.max(1e-4, sanitizeNum(w.obsStd[i], 1));
-            const mean = sanitizeNum(w.obsMean[i], 0);
-            x[i] = clamp((raw - mean) / std, -5.0, 5.0);
-        }
-
-        const z1 = linearVec(x, w.fc1W, w.fc1B);
-        const h1 = layerNormTanh(z1, w.ln1W, w.ln1B, 1e-5);
-        const z2 = linearVec(h1, w.fc2W, w.fc2B);
-        const h2 = layerNormTanh(z2, w.ln2W, w.ln2B, 1e-5);
-        const muTyped = linearVec(h2, w.actorW, w.actorB);
-        const criticOut = linearVec(h2, w.criticW, w.criticB);
-
-        const mu = new Array(RL_ACT_DIM);
-        for (let i = 0; i < RL_ACT_DIM; i++) {
-            mu[i] = sanitizeNum(muTyped[i], 0);
-        }
+        const x = this.normalizeObs(obs);
+        const h1Pre = linearVec(x, w.fc1W, w.fc1B);
+        const h1 = layerNormTanh(h1Pre, w.ln1W, w.ln1B, 1e-5);
+        const h2Pre = linearVec(h1, w.fc2W, w.fc2B);
+        const h2 = layerNormTanh(h2Pre, w.ln2W, w.ln2B, 1e-5);
+        const cmdLogits = Array.from(linearVec(h2, w.cmdW, w.cmdB));
+        const moveMu = Array.from(linearVec(h2, w.moveW, w.moveB));
+        const healLogits = Array.from(linearVec(h2, w.healW, w.healB));
+        const valVec = linearVec(h2, w.criticW, w.criticB);
         return {
-            mu,
-            value: sanitizeNum(criticOut[0], 0),
-            logStd: w.logStd,
+            cmdLogits,
+            moveMu,
+            moveLogStd: w.moveLogStd.slice(0, RL_MOVE_DIM),
+            healLogits,
+            value: sanitizeNum(valVec[0], 0),
         };
     }
 
-    act(obs, actionMask = null, deterministic = true) {
-        const mask = actionMask && actionMask.length === RL_ACT_DIM ? actionMask : buildActionMask(obs);
-        const { mu, value, logStd } = this.forward(obs);
-        const action = new Array(RL_ACT_DIM);
-        let logProb = 0;
-
-        if (deterministic) {
-            for (let i = 0; i < RL_ACT_DIM; i++) {
-                action[i] = i < RL_MACRO_DIM ? clamp(mu[i], -RL_ACTION_CLAMP, RL_ACTION_CLAMP) : mu[i];
-            }
-        } else {
-            for (let i = 0; i < RL_ACT_DIM; i++) {
-                const active = mask[i] > 0.5;
-                if (!active) {
-                    action[i] = mu[i];
-                    continue;
-                }
-                const ls = clamp(sanitizeNum(logStd[i], -1.0), -2.5, -0.2);
-                const std = Math.exp(ls);
-                const a = mu[i] + std * gaussianNoise();
-                const z = (a - mu[i]) / std;
-                logProb += -0.5 * z * z - ls - 0.5 * LOG_2PI;
-                action[i] = a;
-            }
-        }
-
-        const macroMults = new Array(RL_MACRO_DIM);
-        for (let i = 0; i < RL_MACRO_DIM; i++) {
-            macroMults[i] = Math.exp(clamp(action[i], -RL_ACTION_CLAMP, RL_ACTION_CLAMP));
-        }
-
-        const tactActive = mask[RL_MACRO_DIM] > 0.5;
-        const tacticalCmd = tactActive
-            ? {
-                active: true,
-                forwardBack: Math.tanh(action[14]),
-                leftRight: Math.tanh(action[15]),
-                stepScale: sigmoid(action[16]),
-                healBias: Math.tanh(action[17]),
-            }
-            : {
-                active: false,
-                forwardBack: 0,
-                leftRight: 0,
-                stepScale: 0.5,
-                healBias: 0,
+    act(obs, validCmdMask = null, deterministic = false) {
+        const mask = validCmdMask || buildValidCmdMask(obs);
+        if (!this.weights) {
+            const moveXY = [0.0, 0.0];
+            return {
+                cmd: 0,
+                moveXY,
+                healMode: 0,
+                validCmdMask: mask,
+                logProb: 0.0,
+                value: 0.0,
             };
+        }
+
+        const { cmdLogits, moveMu, moveLogStd, healLogits, value } = this.forward(obs);
+
+        const cmdProbs = maskedSoftmax(cmdLogits, mask);
+        const cmd = deterministic ? argmaxCategorical(cmdProbs) : sampleCategorical(cmdProbs);
+        const cmdLogProb = Math.log(Math.max(1e-8, cmdProbs[cmd]));
+
+        const moveXY = new Array(RL_MOVE_DIM);
+        let moveLogProb = 0.0;
+        for (let i = 0; i < RL_MOVE_DIM; i++) {
+            const m = sanitizeNum(moveMu[i], 0);
+            const ls = clamp(sanitizeNum(moveLogStd[i], -0.7), -2.5, -0.1);
+            const std = Math.exp(ls);
+            const sampled = deterministic ? m : (m + std * gaussianNoise());
+            const clipped = clamp(sampled, -1.0, 1.0);
+            moveXY[i] = clipped;
+            if (cmd === 0) {
+                const z = (clipped - m) / std;
+                moveLogProb += -0.5 * z * z - ls - 0.5 * LOG_2PI;
+            }
+        }
+
+        const healProbs = maskedSoftmax(healLogits, null);
+        const healMode = deterministic ? argmaxCategorical(healProbs) : sampleCategorical(healProbs);
+        const healLogProb = Math.log(Math.max(1e-8, healProbs[healMode]));
 
         return {
-            action,
-            actionMask: mask,
-            macroMults,
-            tacticalCmd,
-            logProb: sanitizeNum(logProb, 0),
-            value: sanitizeNum(value, 0),
-            mu,
+            cmd,
+            moveXY,
+            healMode,
+            validCmdMask: mask,
+            logProb: cmdLogProb + moveLogProb + healLogProb,
+            value,
         };
     }
 }
 
-export function extractRlObservation(world, brain, tracker = null, now = Date.now()) {
+export function extractRlV3Observation(world, brain, tracker, now) {
     const obs = new Array(RL_OBS_DIM).fill(0);
-    if (!world) return obs;
-    const self = world.getSelf();
+    const self = world && world.getSelf ? world.getSelf() : null;
     if (!self || !self.pos) return obs;
 
-    const st = brain && brain.state ? brain.state : null;
-    const sense = st && st.lastSense ? st.lastSense : null;
-
-    // [0..11] Self state
-    const hp = sense ? sense.hpPercent : sanitizeNum(self.health, 100);
-    const boost = sense ? sense.adrenaline : sanitizeNum(self.boost, 0);
+    const sense = brain && brain.state ? brain.state.lastSense : null;
+    const inv = self.inventory || {};
+    const hp = sanitizeNum(self.health, 100);
+    const boost = sanitizeNum(self.boost, 0);
     const helmetLv = sense ? sense.helmetLevel : parseGearLv(self.helmet);
     const vestLv = sense ? sense.vestLevel : parseGearLv(self.chest);
     const packLv = sense ? sense.packLevel : parseGearLv(self.backpack);
+    const scopeLv = scoreScope(sense ? sense.scope : self.scope);
 
-    let g0Score = 0;
-    let g1Score = 0;
-    let activeClipRatio = 0;
-    let reserveAmmoRatio = 0;
-    let hasUsableGun = 0;
-    if (sense && Array.isArray(sense.guns)) {
-        const s0 = sense.guns[0] ? sanitizeNum(sense.guns[0].score, 0) : 0;
-        const s1 = sense.guns[1] ? sanitizeNum(sense.guns[1].score, 0) : 0;
-        g0Score = Math.max(s0, s1);
-        g1Score = Math.min(s0, s1);
-        hasUsableGun = sense.hasUsableGun ? 1 : 0;
-        if (sense.activeGun && sense.activeGun.maxClip > 0) {
-            activeClipRatio = clamp(sense.activeGun.ammo / sense.activeGun.maxClip, 0, 1);
-            reserveAmmoRatio = clamp(sense.activeGun.reserve / 90, 0, 1);
-        } else if (sense.guns[0]) {
-            activeClipRatio = clamp(sense.guns[0].ammo / Math.max(1, sense.guns[0].maxClip), 0, 1);
-            reserveAmmoRatio = clamp(sense.guns[0].reserve / 90, 0, 1);
-        }
-    } else if (Array.isArray(self.weapons)) {
-        const w0 = self.weapons[0] && self.weapons[0].type ? (GUN_TIER_FALLBACK[self.weapons[0].type] || 70) : 0;
-        const w1 = self.weapons[1] && self.weapons[1].type ? (GUN_TIER_FALLBACK[self.weapons[1].type] || 70) : 0;
-        g0Score = Math.max(w0, w1);
-        g1Score = Math.min(w0, w1);
-        hasUsableGun = ((self.weapons[0]?.ammo || 0) > 0 || (self.weapons[1]?.ammo || 0) > 0) ? 1 : 0;
+    const g0 = sense && sense.guns && sense.guns[0] ? sense.guns[0] : null;
+    const g1 = sense && sense.guns && sense.guns[1] ? sense.guns[1] : null;
+    const g0Score = g0 && g0.usable ? (g0.score || GUN_TIER_FALLBACK[g0.type] || 70) : 0;
+    const g1Score = g1 && g1.usable ? (g1.score || GUN_TIER_FALLBACK[g1.type] || 70) : 0;
+    const bestGun = Math.max(g0Score, g1Score);
+    const secondGun = Math.min(g0Score, g1Score);
+
+    let activeAmmoRatio = 0;
+    let totalReserve = 0;
+    if (sense && sense.activeGun && sense.activeGun.usable) {
+        activeAmmoRatio = clamp(sense.activeGun.ammo / Math.max(1, sense.activeGun.maxClip || 1), 0, 1);
+    } else if (g0 && g0.usable) {
+        activeAmmoRatio = clamp(g0.ammo / Math.max(1, g0.maxClip || 1), 0, 1);
     }
-
-    const zoomVal = sanitizeNum(self.zoom, 28);
-    let isInside = 0;
-    for (let i = 0; i < world.buildings.length; i++) {
-        const b = world.buildings[i];
-        if (!b || !b.active || !b.bounds || b.ceilingDead) continue;
-        if (!sameLayer(self.layer || 0, b.layer || 0)) continue;
-        if (b.bounds.min && b.bounds.max &&
-            self.pos.x >= b.bounds.min.x && self.pos.x <= b.bounds.max.x &&
-            self.pos.y >= b.bounds.min.y && self.pos.y <= b.bounds.max.y) {
-            isInside = 1;
-            break;
+    if (sense && sense.guns) {
+        for (let i = 0; i < 2; i++) {
+            const g = sense.guns[i];
+            if (g && g.usable) totalReserve += sanitizeNum(g.reserve, 0);
         }
     }
 
+    const totalHealNorm = clamp(
+        (sanitizeNum(inv.bandage, 0) * 15 + sanitizeNum(inv.healthkit, 0) * 100) / 220,
+        0,
+        1,
+    );
+    const totalBoostNorm = clamp(
+        (sanitizeNum(inv.soda, 0) * 25 + sanitizeNum(inv.painkiller, 0) * 50) / 150,
+        0,
+        1,
+    );
+
+    // [0..15] Self & Combat Readiness
     obs[0] = clamp(hp / 100, 0, 1);
     obs[1] = clamp(boost / 100, 0, 1);
     obs[2] = clamp(helmetLv / 4, 0, 1);
     obs[3] = clamp(vestLv / 4, 0, 1);
     obs[4] = clamp(packLv / 4, 0, 1);
-    obs[5] = clamp(g0Score / 200, 0, 1);
-    obs[6] = clamp(g1Score / 200, 0, 1);
-    obs[7] = hasUsableGun;
-    obs[8] = activeClipRatio;
-    obs[9] = reserveAmmoRatio;
-    obs[10] = clamp((zoomVal - 24) / 80, 0, 1);
-    obs[11] = isInside;
+    obs[5] = clamp(scopeLv / 4, 0, 1);
+    obs[6] = clamp(bestGun / 200, 0, 1);
+    obs[7] = clamp(secondGun / 200, 0, 1);
+    obs[8] = activeAmmoRatio;
+    obs[9] = clamp(totalReserve / 180, 0, 1);
+    obs[10] = totalHealNorm;
+    obs[11] = totalBoostNorm;
+    obs[12] = sense && sense.isHealing ? 1 : 0;
+    obs[13] = sense && sense.isReloading ? 1 : 0;
+    obs[14] = g0 && g0.usable ? 1 : 0;
+    obs[15] = g1 && g1.usable ? 1 : 0;
 
-    // [12..17] Action & consumables
-    const inv = (sense && sense.inventory) || self.inventory || {};
-    const bandages = sanitizeNum(inv.bandage, 0);
-    const healthkits = sanitizeNum(inv.healthkit, 0);
-    const sodas = sanitizeNum(inv.soda, 0);
-    const painkillers = sanitizeNum(inv.painkiller, 0);
-    const throwables = sanitizeNum(inv.frag, 0) + sanitizeNum(inv.mirv, 0) + sanitizeNum(inv.strobe, 0);
-    const hasFlare = (self.weapons && self.weapons.some((w) => w && (w.type === "flare_gun" || w.type === "flare_gun_dual") && w.ammo > 0)) ? 1 : 0;
-
-    obs[12] = (sense ? sense.isHealing : self.actionType === 3) ? 1 : 0;
-    obs[13] = (sense ? sense.isReloading : (self.actionType === 1 || self.actionType === 2)) ? 1 : 0;
-    obs[14] = clamp(bandages / 10, 0, 1);
-    obs[15] = clamp(healthkits / 3, 0, 1);
-    obs[16] = clamp((sodas + 2 * painkillers) / 6, 0, 1);
-    obs[17] = (throwables > 0 || hasFlare) ? 1 : 0;
-
-    // [18..27] Threats (Live + 5s Ghost)
-    const liveEnemies = world.getEnemies();
+    // [16..35] Top-3 Enemies + Immediate Threat Context
+    const liveEnemies = world.getEnemies ? world.getEnemies() : [];
     const ghosts = typeof world.getGhostEnemies === "function" ? world.getGhostEnemies(now) : [];
-    const combinedThreats = [];
+    const brainEnemies = (brain && brain.state && Array.isArray(brain.state.enemies)) ? brain.state.enemies : null;
+
+    const candidates = [];
+    const seenIds = new Set();
+    if (brainEnemies) {
+        for (let i = 0; i < brainEnemies.length; i++) {
+            const e = brainEnemies[i];
+            if (!e || !e.pos || e.isDowned) continue;
+            seenIds.add(e.id);
+            candidates.push({
+                pos: e.pos,
+                dist: sanitizeNum(e.dist, Math.hypot(e.pos.x - self.pos.x, e.pos.y - self.pos.y)),
+                sameFloor: !!e.sameLayer,
+                isGhost: !!e.isGhost,
+                estHp: typeof e.estHpRemaining === "number" ? e.estHpRemaining : clamp(100 - (e.damageDealt || 0), 5, 100),
+                dir: e.player && e.player.dir ? e.player.dir : null,
+                actionType: e.actionType || 0,
+            });
+        }
+    }
     for (let i = 0; i < liveEnemies.length; i++) {
         const e = liveEnemies[i];
-        if (!e || !e.pos) continue;
-        combinedThreats.push({
-            id: e.__id,
+        if (!e || !e.pos || e.downed || seenIds.has(e.__id)) continue;
+        seenIds.add(e.__id);
+        candidates.push({
             pos: e.pos,
-            dir: e.dir || { x: 1, y: 0 },
-            layer: e.layer || 0,
-            activeWeapon: e.activeWeapon || "fists",
-            actionType: e.actionType || 0,
             dist: Math.hypot(e.pos.x - self.pos.x, e.pos.y - self.pos.y),
+            sameFloor: sameLayer(self.layer || 0, e.layer || 0),
             isGhost: false,
+            estHp: 100,
+            dir: e.dir || null,
+            actionType: e.actionType || 0,
         });
     }
     for (let i = 0; i < ghosts.length; i++) {
         const g = ghosts[i];
-        if (!g || !g.pos) continue;
-        combinedThreats.push({
-            id: g.__id,
+        if (!g || !g.pos || g.downed || seenIds.has(g.__id)) continue;
+        seenIds.add(g.__id);
+        candidates.push({
             pos: g.pos,
-            dir: g.dir || { x: 1, y: 0 },
-            layer: g.layer || 0,
-            activeWeapon: g.activeWeapon || "fists",
-            actionType: g.actionType || 0,
             dist: Math.hypot(g.pos.x - self.pos.x, g.pos.y - self.pos.y),
+            sameFloor: sameLayer(self.layer || 0, g.layer || 0),
             isGhost: true,
+            estHp: 100,
+            dir: g.dir || null,
+            actionType: g.actionType || 0,
         });
     }
-    combinedThreats.sort((a, b) => a.dist - b.dist);
 
-    obs[18] = clamp(liveEnemies.length / 4, 0, 1);
-    obs[19] = clamp(ghosts.length / 3, 0, 1);
+    candidates.sort((a, b) => {
+        if (a.sameFloor !== b.sameFloor) return a.sameFloor ? -1 : 1;
+        return a.dist - b.dist;
+    });
 
+    const maxEnemyRange = 70.0;
+    let sameFloorCount = 0;
     let primarySameFloorThreat = null;
-    for (let i = 0; i < combinedThreats.length; i++) {
-        if (sameLayer(self.layer || 0, combinedThreats[i].layer)) {
-            primarySameFloorThreat = combinedThreats[i];
-            break;
+    for (let i = 0; i < candidates.length; i++) {
+        if (candidates[i].sameFloor && candidates[i].dist <= 65) {
+            sameFloorCount += 1;
+            if (!primarySameFloorThreat) primarySameFloorThreat = candidates[i];
         }
     }
 
-    if (combinedThreats.length > 0) {
-        const t0 = combinedThreats[0];
-        const enemyBrainEntry = st && Array.isArray(st.enemies)
-            ? st.enemies.find((e) => e && e.id === t0.id)
-            : null;
-        const losClear = sameLayer(self.layer || 0, t0.layer) &&
-            !(typeof world.hasSolidObstacleBetween === "function" && world.hasSolidObstacleBetween(self.pos, t0.pos, self.layer || 0, true));
-        const estHp = enemyBrainEntry && typeof enemyBrainEntry.estHpRemaining === "number"
-            ? enemyBrainEntry.estHpRemaining
-            : 100;
-        obs[20] = clamp(1 - t0.dist / 110, 0, 1);
-        obs[21] = t0.isGhost ? 1 : 0;
-        obs[22] = losClear ? 1 : 0;
-        obs[23] = clamp(estHp / 100, 0, 1);
-        obs[24] = clamp((GUN_TIER_FALLBACK[t0.activeWeapon] || 70) / 200, 0, 1);
-    }
-    if (combinedThreats.length > 1) {
-        obs[25] = clamp(1 - combinedThreats[1].dist / 110, 0, 1);
-    }
-    obs[26] = tracker && (now - tracker.lastDamagedAt < 2000) ? 1 : 0;
-    obs[27] = tracker && (now - tracker.lastDealtDmgAt < 2000) ? 1 : 0;
-
-    // [28..33] Nearby opportunities (< 38u same layer)
-    const curScopeLv = scoreScope(sense ? sense.scope : self.scope);
-    let gunUpgrade = 0;
-    let gearScopeUpgrade = 0;
-    let healBoostNear = 0;
-    for (let i = 0; i < world.loots.length; i++) {
-        const l = world.loots[i];
-        if (!l || !l.active || !sameLayer(l.layer || 0, self.layer || 0)) continue;
-        const d = Math.hypot(l.pos.x - self.pos.x, l.pos.y - self.pos.y);
-        if (d > 38) continue;
-        const cat = LOOT_ITEM_TYPES[l.type];
-        if (cat === "gun") {
-            const sc = GUN_TIER_FALLBACK[l.type] || 70;
-            if (g1Score === 0 || sc > g1Score + 4) gunUpgrade = 1;
-        } else if (cat === "helmet" && parseGearLv(l.type) > helmetLv) {
-            gearScopeUpgrade = 1;
-        } else if (cat === "chest" && parseGearLv(l.type) > vestLv) {
-            gearScopeUpgrade = 1;
-        } else if (cat === "backpack" && parseGearLv(l.type) > packLv) {
-            gearScopeUpgrade = 1;
-        } else if (cat === "scope" && scoreScope(l.type) > curScopeLv) {
-            gearScopeUpgrade = 1;
-        } else if ((cat === "heal" || cat === "boost") && (hp < 95 || boost < 85)) {
-            healBoostNear = 1;
-        }
-        if (gunUpgrade && gearScopeUpgrade && healBoostNear) break;
-    }
-
-    let containerNear = 0;
-    let coverNear = 0;
-    const nearbySolidObs = [];
-    for (let i = 0; i < world.obstacles.length; i++) {
-        const o = world.obstacles[i];
-        if (!o || !o.active || o.dead || !o.pos || !sameLayer(o.layer || 0, self.layer || 0)) continue;
-        const d = Math.hypot(o.pos.x - self.pos.x, o.pos.y - self.pos.y);
-        if (d <= 22 && !o.isBush && o.collidable && (!o.destructible || o.isWall || o.armorPlated || o.stonePlated)) {
-            coverNear = 1;
-        }
-        if (d <= 28 && o.destructible && o.type && (o.type.includes("crate") || o.type.includes("chest") || o.type.includes("case") || o.type.includes("locker") || o.type.includes("safe") || o.type.includes("toilet"))) {
-            containerNear = 1;
-        }
-        if (d <= LIDAR_MAX_RANGE + 8 && o.collidable && !o.isBush && !o.isSkin && !(o.isDoor && o.door && o.door.open) && o.collider) {
-            nearbySolidObs.push(o);
+    for (let k = 0; k < 3; k++) {
+        const e = candidates[k];
+        const base = 16 + k * 4;
+        if (e && e.dist <= maxEnemyRange) {
+            obs[base] = 1;
+            obs[base + 1] = clamp((e.pos.x - self.pos.x) / maxEnemyRange, -1, 1);
+            obs[base + 2] = clamp((e.pos.y - self.pos.y) / maxEnemyRange, -1, 1);
+            obs[base + 3] = clamp(e.estHp / 100, 0, 1);
         }
     }
 
-    let airdropNear = 0;
-    for (let i = 0; i < world.airdrops.length; i++) {
-        const a = world.airdrops[i];
-        if (!a || !a.pos) continue;
-        if (Math.hypot(a.pos.x - self.pos.x, a.pos.y - self.pos.y) <= 95) {
-            airdropNear = 1;
-            break;
-        }
+    const hasObsCheck = typeof world.hasSolidObstacleBetween === "function";
+    const hasCombatThreat = !!(primarySameFloorThreat && primarySameFloorThreat.dist <= 55);
+    obs[28] = clamp(sameFloorCount / 4, 0, 1);
+    obs[29] = clamp(ghosts.length / 3, 0, 1);
+    if (hasCombatThreat) {
+        const selfExposed = !(hasObsCheck && world.hasSolidObstacleBetween(self.pos, primarySameFloorThreat.pos, self.layer || 0, true));
+        const dxToSelf = self.pos.x - primarySameFloorThreat.pos.x;
+        const dyToSelf = self.pos.y - primarySameFloorThreat.pos.y;
+        const dLen = Math.hypot(dxToSelf, dyToSelf) || 1;
+        const aimDot = ((primarySameFloorThreat.dir?.x || 0) * (dxToSelf / dLen)) +
+            ((primarySameFloorThreat.dir?.y || 0) * (dyToSelf / dLen));
+        const busyAct = (primarySameFloorThreat.actionType === 1 || primarySameFloorThreat.actionType === 2 || primarySameFloorThreat.actionType === 3) ? 1 : 0;
+        obs[30] = selfExposed ? 1 : 0;
+        obs[31] = clamp(aimDot, -1, 1);
+        obs[32] = busyAct;
     }
+    obs[33] = tracker && (now - tracker.lastDamagedAt < 2000) ? 1 : 0;
+    obs[34] = tracker && (now - tracker.lastDealtDmgAt < 2000) ? 1 : 0;
+    obs[35] = hasCombatThreat ? 1 : 0;
 
-    obs[28] = gunUpgrade;
-    obs[29] = gearScopeUpgrade;
-    obs[30] = healBoostNear;
-    obs[31] = containerNear;
-    obs[32] = airdropNear;
-    obs[33] = coverNear;
-
-    // [34..39] Gas & Match phase
+    // [36..41] Gas & Match phase
     const curGas = world.getCurrentGasCircle();
     const safeGas = world.getSafeGasCircle();
     const distFromSafe = Math.hypot(self.pos.x - safeGas.pos.x, self.pos.y - safeGas.pos.y);
     const distToSafeEdge = distFromSafe - safeGas.rad;
     const inGas = world.gas.mode !== 0 && (Math.hypot(self.pos.x - curGas.pos.x, self.pos.y - curGas.pos.y) > curGas.rad) ? 1 : 0;
-    const maxMap = Math.max(128, (world.map.width || 512) * 0.5);
+    obs[36] = inGas;
+    obs[37] = clamp(distToSafeEdge / 120, -1, 1);
+    obs[38] = clamp((safeGas.pos.x - self.pos.x) / 256, -1, 1);
+    obs[39] = clamp((safeGas.pos.y - self.pos.y) / 256, -1, 1);
+    obs[40] = world.gas.mode === 2 ? 1 : 0;
+    obs[41] = world.aliveCount > 0 ? clamp(world.aliveCount / 40, 0, 1) : 0.5;
 
-    obs[34] = inGas;
-    obs[35] = clamp(distToSafeEdge / 120, -1, 1);
-    obs[36] = world.gas.mode === 2 ? 1 : 0;
-    obs[37] = clamp(world.gas.circleT || 0, 0, 1);
-    obs[38] = clamp(safeGas.rad / maxMap, 0, 1);
-    obs[39] = world.aliveCount > 0 ? clamp(world.aliveCount / 40, 0, 1) : 0.5;
+    // [42..99] Pointer Candidates (Top-6 Loot, Top-4 Break, Exit, Team)
+    const v3Cand = brain && typeof brain.getRlV3Candidates === "function"
+        ? brain.getRlV3Candidates()
+        : (brain && brain.state ? brain.state.lastV3Candidates : null);
 
-    // [40..71] 16-Ray 360-deg Spatial Lidar (enemy-aligned frame) + Cover Shadow Flags
-    const hasCombatThreat = !!(primarySameFloorThreat && primarySameFloorThreat.dist <= 55);
-    const refAngle = primarySameFloorThreat
-        ? Math.atan2(primarySameFloorThreat.pos.y - self.pos.y, primarySameFloorThreat.pos.x - self.pos.x)
-        : Math.atan2((self.dir && self.dir.y) || 0, (self.dir && self.dir.x) || 1);
+    if (v3Cand) {
+        const lSlots = Array.isArray(v3Cand.lootSlots) ? v3Cand.lootSlots : [];
+        for (let k = 0; k < 6; k++) {
+            const s = lSlots[k];
+            const b = 42 + k * 5;
+            if (s) {
+                obs[b] = 1;
+                obs[b + 1] = clamp(s.dx, -1, 1);
+                obs[b + 2] = clamp(s.dy, -1, 1);
+                obs[b + 3] = clamp(s.scoreNorm, 0, 1);
+                obs[b + 4] = s.blocked ? 1 : 0;
+            }
+        }
+        const bSlots = Array.isArray(v3Cand.breakSlots) ? v3Cand.breakSlots : [];
+        for (let k = 0; k < 4; k++) {
+            const s = bSlots[k];
+            const b = 72 + k * 5;
+            if (s) {
+                obs[b] = 1;
+                obs[b + 1] = clamp(s.dx, -1, 1);
+                obs[b + 2] = clamp(s.dy, -1, 1);
+                obs[b + 3] = clamp(s.valueNorm, 0, 1);
+                obs[b + 4] = s.blocked ? 1 : 0;
+            }
+        }
+        if (v3Cand.exitInfo) {
+            obs[92] = v3Cand.exitInfo.hasExit ? 1 : 0;
+            obs[93] = clamp(v3Cand.exitInfo.dx || 0, -1, 1);
+            obs[94] = clamp(v3Cand.exitInfo.dy || 0, -1, 1);
+            obs[95] = v3Cand.exitInfo.inBunkerOrBuilding ? 1 : (((self.layer || 0) & 1) === 1 ? 1 : 0);
+        }
+        if (v3Cand.teamInfo) {
+            obs[96] = v3Cand.teamInfo.hasTeam ? 1 : 0;
+            obs[97] = clamp(v3Cand.teamInfo.dx || 0, -1, 1);
+            obs[98] = clamp(v3Cand.teamInfo.dy || 0, -1, 1);
+            obs[99] = v3Cand.teamInfo.isRevive ? 1 : 0;
+        }
+    } else if (((self.layer || 0) & 1) === 1) {
+        obs[95] = 1;
+    }
 
-    const hasObsCheck = typeof world.hasSolidObstacleBetween === "function";
+    // [100..131] 16-Ray 360-deg World-Frame Spatial Lidar + Cover Shadow Flags
+    const nearbySolidObs = [];
+    for (let i = 0; i < world.obstacles.length; i++) {
+        const o = world.obstacles[i];
+        if (!o || !o.active || o.dead || !o.pos || !sameLayer(o.layer || 0, self.layer || 0)) continue;
+        const d = Math.hypot(o.pos.x - self.pos.x, o.pos.y - self.pos.y);
+        if (d <= LIDAR_MAX_RANGE + 8 && o.collidable && !o.isBush && !o.isSkin && !(o.isDoor && o.door && o.door.open) && o.collider) {
+            nearbySolidObs.push(o);
+        }
+    }
+
     for (let k = 0; k < LIDAR_RAYS; k++) {
-        const ang = refAngle + (k * 2 * Math.PI) / LIDAR_RAYS;
+        const ang = (k * 2 * Math.PI) / LIDAR_RAYS;
         const cosA = Math.cos(ang);
         const sinA = Math.sin(ang);
         const rayEnd = {
@@ -552,7 +597,7 @@ export function extractRlObservation(world, brain, tracker = null, now = Date.no
                 if (hd < minDist) minDist = hd;
             }
         }
-        obs[40 + k] = clamp(minDist / LIDAR_MAX_RANGE, 0, 1);
+        obs[100 + k] = clamp(minDist / LIDAR_MAX_RANGE, 0, 1);
 
         let coverShadow = 0;
         if (hasCombatThreat && hasObsCheck && minDist >= 2.2) {
@@ -565,48 +610,80 @@ export function extractRlObservation(world, brain, tracker = null, now = Date.no
                 coverShadow = 1;
             }
         }
-        obs[56 + k] = coverShadow;
-    }
-
-    // [72..75] Instantaneous Combat Exposure & Enemy State
-    if (hasCombatThreat) {
-        const selfExposed = !(hasObsCheck && world.hasSolidObstacleBetween(self.pos, primarySameFloorThreat.pos, self.layer || 0, true));
-        const dxToSelf = self.pos.x - primarySameFloorThreat.pos.x;
-        const dyToSelf = self.pos.y - primarySameFloorThreat.pos.y;
-        const dLen = Math.hypot(dxToSelf, dyToSelf) || 1;
-        const aimDot = ((primarySameFloorThreat.dir?.x || 0) * (dxToSelf / dLen)) +
-            ((primarySameFloorThreat.dir?.y || 0) * (dyToSelf / dLen));
-        const busyAct = (primarySameFloorThreat.actionType === 1 || primarySameFloorThreat.actionType === 2 || primarySameFloorThreat.actionType === 3) ? 1 : 0;
-
-        obs[72] = selfExposed ? 1 : 0;
-        obs[73] = clamp(aimDot, -1, 1);
-        obs[74] = busyAct;
-        obs[75] = 1;
-    } else {
-        obs[72] = 0;
-        obs[73] = 0;
-        obs[74] = 0;
-        obs[75] = 0;
+        obs[116 + k] = coverShadow;
     }
 
     return obs;
+}
+
+function mapTeacherActionToV3(world, brain, obs, mask) {
+    const self = world.getSelf();
+    const sense = brain?.state?.lastSense || null;
+    const stop = brain?.state?.lastTeacherMoveOrder?.activeStop || null;
+    const v3Cand = brain && typeof brain.getRlV3Candidates === "function"
+        ? brain.getRlV3Candidates()
+        : (brain?.state?.lastV3Candidates || null);
+
+    let healMode = 0;
+    if (sense && sense.isHealing) {
+        healMode = 1;
+    }
+
+    let cmd = 0;
+    let moveXY = [0.0, 0.0];
+
+    if (stop && v3Cand) {
+        if (stop.kind === "loot" && stop.lootRef) {
+            const idx = (v3Cand.lootSlots || []).findIndex((s) => s.id === stop.lootRef.__id || s.key === stop.key);
+            if (idx >= 0 && idx < 6 && mask[1 + idx] > 0.5) {
+                cmd = 1 + idx;
+            }
+        } else if ((stop.kind === "container" || stop.kind === "puzzle" || stop.kind === "airdrop_unlock") && stop.obsRef) {
+            const idx = (v3Cand.breakSlots || []).findIndex((s) => s.id === stop.obsRef.__id || s.key === stop.key);
+            if (idx >= 0 && idx < 4 && mask[7 + idx] > 0.5) {
+                cmd = 7 + idx;
+            }
+        } else if (stop.kind === "escape_building" && mask[11] > 0.5) {
+            cmd = 11;
+        } else if ((stop.kind === "revive_teammate" || stop.kind === "team_ping_support" || stop.kind === "team_regroup") && mask[12] > 0.5) {
+            cmd = 12;
+        }
+    }
+
+    if (cmd === 0 && self && self.pos) {
+        const tgt = (brain?.state?.allAutoGoalPos && typeof brain.state.allAutoGoalPos.x === "number")
+            ? brain.state.allAutoGoalPos
+            : (stop && stop.pos ? stop.pos : null);
+        if (tgt) {
+            const dx = tgt.x - self.pos.x;
+            const dy = tgt.y - self.pos.y;
+            const d = Math.hypot(dx, dy);
+            if (d > 0.6) {
+                const scale = clamp(d / 32.0, 0.25, 1.0);
+                moveXY = [clamp((dx / d) * scale, -1, 1), clamp((dy / d) * scale, -1, 1)];
+            }
+        }
+    }
+
+    return { cmd, moveXY, healMode };
 }
 
 export class RlBotController {
     constructor(opts = {}) {
         this.enabled = opts.enabled !== undefined ? !!opts.enabled : true;
         this.train = !!opts.train;
+        this.bcRecord = !!opts.bcRecord;
         this.trainerUrl = opts.trainerUrl || "";
         this.botId = opts.botId || `bot_${Math.random().toString(36).slice(2, 10)}`;
         this.model = opts.model || new RlPolicyModel({ policyPath: opts.policyPath });
 
-        this.combatIntervalMs = opts.combatIntervalMs || 250; // 4 Hz tactical combat cadence
-        this.decisionIntervalMs = opts.decisionIntervalMs || 500; // 2 Hz macro out-of-combat cadence
+        this.combatIntervalMs = opts.combatIntervalMs || 250; // 4 Hz in combat
+        this.decisionIntervalMs = opts.decisionIntervalMs || 450; // ~2.2 Hz out of combat
         this.eventDebounceMs = opts.eventDebounceMs || 160;
         this.batchFlushSize = opts.batchFlushSize || 16;
-        this.macroEmaAlpha = typeof opts.macroEmaAlpha === "number" ? clamp(opts.macroEmaAlpha, 0.05, 1.0) : 0.35;
 
         this.transitionQueue = [];
+        this.bcQueue = [];
         this.inflightRequest = false;
         this.resetEpisode();
     }
@@ -614,19 +691,23 @@ export class RlBotController {
     resetEpisode() {
         this.lastDecisionAt = 0;
         this.prevObs = null;
-        this.prevAction = null;
-        this.prevActionMask = null;
+        this.prevValidMask = null;
+        this.prevCmd = 0;
+        this.prevMoveXY = [0, 0];
+        this.prevHealMode = 0;
         this.prevLogProb = 0;
         this.prevValue = 0;
-        this.hasSmoothedMacro = false;
-        this.currentMults = new Array(RL_MACRO_DIM).fill(1.0);
-        this.currentTactical = {
-            active: false,
-            forwardBack: 0,
-            leftRight: 0,
-            stepScale: 0.5,
-            healBias: 0,
+        this.currentCmdObj = {
+            cmd: 0,
+            moveDx: 0,
+            moveDy: 0,
+            healMode: 0,
+            targetEntityId: 0,
         };
+        this.lastObs = null;
+        this.inBunker = false;
+        this.prevInBunker = false;
+        this.bcRecordedCount = 0;
 
         this.lastHp = 100;
         this.lastKills = 0;
@@ -653,6 +734,7 @@ export class RlBotController {
         const curHp = sanitizeNum(self.health, 100);
         const curKills = sanitizeNum(world.kills, 0);
         const inGas = world.isInGas(self.pos, 0);
+        const curInBunker = ((self.layer || 0) & 1) === 1;
 
         if (self.pos) {
             this.posHistory.push({ ts: now, x: self.pos.x, y: self.pos.y });
@@ -671,6 +753,12 @@ export class RlBotController {
             this.pendingReward += Math.min(0.4, hpDelta * 0.008);
         }
         this.lastHp = curHp;
+
+        if (this.prevInBunker && !curInBunker && inGas) {
+            this.pendingReward += 0.25;
+        }
+        this.prevInBunker = curInBunker;
+        this.inBunker = curInBunker;
 
         let dmgThisStep = 0;
         const brainEnemies = brain?.state?.enemies;
@@ -706,29 +794,21 @@ export class RlBotController {
             ? (sense.helmetLevel + sense.vestLevel + sense.packLevel)
             : (parseGearLv(self.helmet) + parseGearLv(self.chest) + parseGearLv(self.backpack));
         if (gearSum > this.lastGearTierSum) {
-            this.pendingReward += (gearSum - this.lastGearTierSum) * 0.10;
+            this.pendingReward += (gearSum - this.lastGearTierSum) * 0.12;
             this.lastGearTierSum = gearSum;
         }
         const g0 = sense?.guns?.[0]?.score || 0;
         const g1 = sense?.guns?.[1]?.score || 0;
         const bestGun = Math.max(g0, g1);
         if (bestGun > this.lastBestGunScore + 8) {
-            this.pendingReward += 0.12;
+            this.pendingReward += 0.15;
             this.lastBestGunScore = bestGun;
         }
     }
 
-    beforeTick(world, brain, now = Date.now()) {
-        if (!this.enabled || !brain) return;
-        this.model.maybeReload();
-
+    _shouldDecideNow(world, now) {
         const self = world.getSelf();
-        if (!self || !world.joined || !world.map.loaded || world.gameOver || self.dead) {
-            return;
-        }
-
-        this._accumulateStepEvents(world, brain, now);
-
+        if (!self || !self.pos) return false;
         const liveEnemies = world.getEnemies();
         const ghosts = typeof world.getGhostEnemies === "function" ? world.getGhostEnemies(now) : [];
         let hasNearbyThreat = false;
@@ -750,7 +830,6 @@ export class RlBotController {
                 }
             }
         }
-
         const liveEnemyCount = liveEnemies.length;
         const tookSuddenHit = (now - this.lastDamagedAt) < 250;
         const enemyChanged = liveEnemyCount !== this.lastLiveEnemyCount;
@@ -760,21 +839,44 @@ export class RlBotController {
         const elapsed = now - this.lastDecisionAt;
         const duePeriodic = this.lastDecisionAt === 0 || elapsed >= targetInterval;
         const dueEvent = (tookSuddenHit || enemyChanged) && elapsed >= this.eventDebounceMs;
+        return duePeriodic || dueEvent;
+    }
 
-        if (!duePeriodic && !dueEvent) {
+    beforeTick(world, brain, now = Date.now()) {
+        if (!this.enabled || !brain) return;
+        const self = world.getSelf();
+        if (!self || !world.joined || !world.map.loaded || world.gameOver || self.dead) {
             return;
         }
 
-        const obs = extractRlObservation(world, brain, this, now);
-        const actionMask = buildActionMask(obs);
+        if (this.bcRecord) {
+            if (typeof brain.setRlCommanderEnabled === "function") {
+                brain.setRlCommanderEnabled(false);
+            }
+            this._accumulateStepEvents(world, brain, now);
+            return;
+        }
 
-        // Tactical shaping: reward safe cover heal/reload, penalize stalling while exposed in retreat
+        this.model.maybeReload();
+        this._accumulateStepEvents(world, brain, now);
+
+        if (!this._shouldDecideNow(world, now)) {
+            if (typeof brain.applyRlV3Command === "function") {
+                brain.applyRlV3Command(this.currentCmdObj);
+            }
+            return;
+        }
+
+        const obs = extractRlV3Observation(world, brain, this, now);
+        this.lastObs = obs;
+        const validMask = buildValidCmdMask(obs);
+
+        // Tactical shaping: survival tick + safe cover heal + anti-stall when exposed
         this.pendingReward += 0.004;
-        if (obs[75] > 0.5 && obs[72] < 0.5 && (obs[12] > 0.5 || obs[13] > 0.5)) {
+        if (obs[35] > 0.5 && obs[30] < 0.5 && (obs[12] > 0.5 || obs[13] > 0.5)) {
             this.pendingReward += 0.02;
         }
-        const modeLabel = brain?.state?.allAutoModeLabel || "";
-        if (obs[75] > 0.5 && obs[72] > 0.5 && (modeLabel === "RETREAT" || modeLabel === "RELOAD") && this.posHistory.length >= 2) {
+        if (obs[35] > 0.5 && obs[30] > 0.5 && this.posHistory.length >= 2) {
             const oldest = this.posHistory[0];
             if (now - oldest.ts >= 1000 && self.pos) {
                 const disp = Math.hypot(self.pos.x - oldest.x, self.pos.y - oldest.y);
@@ -791,8 +893,10 @@ export class RlBotController {
             this.transitionQueue.push({
                 botId: this.botId,
                 obs: this.prevObs,
-                action: this.prevAction,
-                actionMask: this.prevActionMask,
+                validCmdMask: this.prevValidMask,
+                cmd: this.prevCmd,
+                moveXY: this.prevMoveXY,
+                healMode: this.prevHealMode,
                 logProb: this.prevLogProb,
                 value: this.prevValue,
                 reward: stepReward,
@@ -805,34 +909,82 @@ export class RlBotController {
         }
         this.pendingReward = 0;
 
-        const out = this.model.act(obs, actionMask, !this.train);
+        const out = this.model.act(obs, validMask, !this.train);
         this.prevObs = obs;
-        this.prevAction = out.action;
-        this.prevActionMask = out.actionMask;
+        this.prevValidMask = out.validCmdMask;
+        this.prevCmd = out.cmd;
+        this.prevMoveXY = out.moveXY;
+        this.prevHealMode = out.healMode;
         this.prevLogProb = out.logProb;
         this.prevValue = out.value;
-        if (!this.hasSmoothedMacro) {
-            this.currentMults = out.macroMults.slice();
-            this.hasSmoothedMacro = true;
-        } else {
-            const alpha = this.macroEmaAlpha;
-            for (let i = 0; i < RL_MACRO_DIM; i++) {
-                this.currentMults[i] = (1 - alpha) * this.currentMults[i] + alpha * out.macroMults[i];
+
+        let targetEntityId = 0;
+        const v3Cand = typeof brain.getRlV3Candidates === "function" ? brain.getRlV3Candidates() : null;
+        if (v3Cand) {
+            if (out.cmd >= 1 && out.cmd <= 6) {
+                const slot = v3Cand.lootSlots && v3Cand.lootSlots[out.cmd - 1];
+                if (slot) targetEntityId = slot.id || 0;
+            } else if (out.cmd >= 7 && out.cmd <= 10) {
+                const slot = v3Cand.breakSlots && v3Cand.breakSlots[out.cmd - 7];
+                if (slot) targetEntityId = slot.id || 0;
             }
         }
-        this.currentTactical = out.tacticalCmd;
+
+        this.currentCmdObj = {
+            cmd: out.cmd,
+            moveDx: out.moveXY[0],
+            moveDy: out.moveXY[1],
+            healMode: out.healMode,
+            targetEntityId,
+        };
         this.lastDecisionAt = now;
 
-        if (typeof brain.applyRlControl === "function") {
-            brain.applyRlControl(this.currentMults, this.currentTactical);
-        } else if (typeof brain.applyRlMultipliers === "function") {
-            brain.applyRlMultipliers(this.currentMults);
+        if (typeof brain.applyRlV3Command === "function") {
+            brain.applyRlV3Command(this.currentCmdObj);
+        }
+    }
+
+    afterTick(world, brain, now = Date.now()) {
+        if (!this.enabled || !this.bcRecord || !brain) return;
+        const self = world.getSelf();
+        if (!self || !world.joined || !world.map.loaded || world.gameOver || self.dead) {
+            return;
+        }
+        if (!this._shouldDecideNow(world, now)) {
+            return;
+        }
+        this.lastDecisionAt = now;
+        const obs = extractRlV3Observation(world, brain, this, now);
+        const mask = buildValidCmdMask(obs);
+        const act = mapTeacherActionToV3(world, brain, obs, mask);
+
+        this.currentCmdObj = {
+            cmd: act.cmd,
+            moveDx: act.moveXY[0],
+            moveDy: act.moveXY[1],
+            healMode: act.healMode,
+            targetEntityId: 0,
+        };
+        this.bcQueue.push({
+            obs,
+            validCmdMask: mask,
+            cmd: act.cmd,
+            moveXY: act.moveXY,
+            healMode: act.healMode,
+        });
+        this.bcRecordedCount += 1;
+        if (this.bcQueue.length >= 10) {
+            this.flushBc(false);
         }
     }
 
     onGameOver(msg, world, brain, now = Date.now()) {
         if (!this.enabled || this.terminalSent) return;
         this.terminalSent = true;
+        if (this.bcRecord) {
+            this.flushBc(true);
+            return;
+        }
         this._accumulateStepEvents(world, brain, now);
 
         const won = !!(msg && msg.gameOver);
@@ -842,7 +994,7 @@ export class RlBotController {
         else if (rank > 0 && rank <= 3) termReward = 3.0;
         else if (rank > 0 && rank <= 8) termReward = 0.5;
 
-        const finalObs = extractRlObservation(world, brain, this, now);
+        const finalObs = extractRlV3Observation(world, brain, this, now);
         const stepReward = clamp(this.pendingReward, -3.5, 5.5) + termReward;
         this.pendingReward = 0;
         this.episodeReward += stepReward;
@@ -852,8 +1004,10 @@ export class RlBotController {
             this.transitionQueue.push({
                 botId: this.botId,
                 obs: this.prevObs,
-                action: this.prevAction,
-                actionMask: this.prevActionMask,
+                validCmdMask: this.prevValidMask,
+                cmd: this.prevCmd,
+                moveXY: this.prevMoveXY,
+                healMode: this.prevHealMode,
                 logProb: this.prevLogProb,
                 value: this.prevValue,
                 reward: stepReward,
@@ -861,77 +1015,87 @@ export class RlBotController {
                 nextObs: finalObs,
             });
             this.prevObs = null;
+        }
+
+        if (this.train) {
             this.flush(true, {
                 won,
                 rank,
                 kills: world.kills || 0,
-                steps: this.episodeSteps,
+                dmgDealt: Math.round(this.episodeDmgDealt),
+                dmgTaken: Math.round(this.episodeDmgTaken),
                 epReward: Number(this.episodeReward.toFixed(3)),
-                damageDealt: Math.round(this.episodeDmgDealt),
-                damageTaken: Math.round(this.episodeDmgTaken),
+                steps: this.episodeSteps,
             });
         }
     }
 
-    flush(force = false, episodeSummary = null) {
-        if (!this.train || !this.trainerUrl) return;
-        if (this.transitionQueue.length === 0 && !episodeSummary) return;
-        if (this.inflightRequest && !force) return;
-
-        const batch = this.transitionQueue.splice(0, 128);
-        const payloadObj = {
-            botId: this.botId,
-            policyVersion: this.model.version,
-            transitions: batch,
-        };
-        if (episodeSummary) {
-            payloadObj.episodeSummary = episodeSummary;
-        }
-        const body = Buffer.from(JSON.stringify(payloadObj), "utf-8");
-
+    _postJson(endpointPath, bodyObj) {
+        if (!this.trainerUrl) return;
+        const body = JSON.stringify(bodyObj);
+        let parsed;
         try {
-            const u = new URL("/transitions", this.trainerUrl);
-            const lib = u.protocol === "https:" ? https : http;
-            this.inflightRequest = true;
-            const req = lib.request(
-                {
-                    hostname: u.hostname,
-                    port: u.port || (u.protocol === "https:" ? 443 : 80),
-                    path: u.pathname,
-                    method: "POST",
-                    timeout: 2000,
-                    headers: {
-                        "Content-Type": "application/json",
-                        "Content-Length": body.length,
-                    },
-                },
-                (res) => {
-                    let raw = "";
-                    res.on("data", (chunk) => {
-                        if (raw.length < 4096) raw += chunk;
-                    });
-                    res.on("end", () => {
-                        this.inflightRequest = false;
-                        try {
-                            const data = JSON.parse(raw);
-                            if (data && typeof data.version === "number" && data.version > this.model.version) {
-                                this.model.loadFromDisk(true);
-                            }
-                        } catch (_) {}
-                    });
-                },
-            );
-            req.on("error", () => {
-                this.inflightRequest = false;
-            });
-            req.on("timeout", () => {
-                this.inflightRequest = false;
-                req.destroy();
-            });
-            req.write(body);
-            req.end();
+            parsed = new URL(this.trainerUrl.replace(/\/$/, "") + endpointPath);
         } catch (_) {
-            this.inflightRequest = false;
+            return;
         }
+        const transport = parsed.protocol === "https:" ? https : http;
+        this.inflightRequest = true;
+        const req = transport.request(
+            {
+                hostname: parsed.hostname,
+                port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
+                path: parsed.pathname + parsed.search,
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "Content-Length": Buffer.byteLength(body),
+                },
+                timeout: 1500,
+            },
+            (res) => {
+                res.resume();
+                this.inflightRequest = false;
+            },
+        );
+        req.on("error", () => {
+            this.inflightRequest = false;
+        });
+        req.on("timeout", () => {
+            req.destroy();
+            this.inflightRequest = false;
+        });
+        req.end(body);
+    }
+
+    flush(force = false, episodeSummary = null) {
+        if (!this.train || !this.trainerUrl) {
+            this.transitionQueue.length = 0;
+            return;
+        }
+        if (this.transitionQueue.length === 0 && !episodeSummary) return;
+        if (!force && this.inflightRequest) return;
+
+        const batch = this.transitionQueue.splice(0, this.transitionQueue.length);
+        this._postJson("/batch", {
+            botId: this.botId,
+            transitions: batch,
+            episodeSummary,
+        });
+    }
+
+    flushBc(force = false) {
+        if (!this.bcRecord || !this.trainerUrl) {
+            this.bcQueue.length = 0;
+            return;
+        }
+        if (this.bcQueue.length === 0) return;
+        if (!force && this.inflightRequest) return;
+
+        const samples = this.bcQueue.splice(0, this.bcQueue.length);
+        this._postJson("/bc_batch", {
+            botId: this.botId,
+            samples,
+        });
     }
 }
