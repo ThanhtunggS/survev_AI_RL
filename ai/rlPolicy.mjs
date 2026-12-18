@@ -604,6 +604,7 @@ export class RlBotController {
         this.decisionIntervalMs = opts.decisionIntervalMs || 500; // 2 Hz macro out-of-combat cadence
         this.eventDebounceMs = opts.eventDebounceMs || 160;
         this.batchFlushSize = opts.batchFlushSize || 16;
+        this.macroEmaAlpha = typeof opts.macroEmaAlpha === "number" ? clamp(opts.macroEmaAlpha, 0.05, 1.0) : 0.35;
 
         this.transitionQueue = [];
         this.inflightRequest = false;
@@ -617,6 +618,7 @@ export class RlBotController {
         this.prevActionMask = null;
         this.prevLogProb = 0;
         this.prevValue = 0;
+        this.hasSmoothedMacro = false;
         this.currentMults = new Array(RL_MACRO_DIM).fill(1.0);
         this.currentTactical = {
             active: false,
@@ -809,7 +811,15 @@ export class RlBotController {
         this.prevActionMask = out.actionMask;
         this.prevLogProb = out.logProb;
         this.prevValue = out.value;
-        this.currentMults = out.macroMults;
+        if (!this.hasSmoothedMacro) {
+            this.currentMults = out.macroMults.slice();
+            this.hasSmoothedMacro = true;
+        } else {
+            const alpha = this.macroEmaAlpha;
+            for (let i = 0; i < RL_MACRO_DIM; i++) {
+                this.currentMults[i] = (1 - alpha) * this.currentMults[i] + alpha * out.macroMults[i];
+            }
+        }
         this.currentTactical = out.tacticalCmd;
         this.lastDecisionAt = now;
 

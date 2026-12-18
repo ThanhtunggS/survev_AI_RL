@@ -244,6 +244,30 @@ function mcExecuteMovementOrder(moveOrder, ctx, preEval) {"""
     return code
 
 
+def patch_anti_jitter_module(rel, code):
+    if rel == "src/ai/priorityMatrix.js":
+        old_score = """  const decay = (Number.isFinite(d0) && d0 > 0) ? (1 / (1 + effDist / d0)) : 1.0;
+  let priority = weightedV * decay;
+  if (stickyKey && key === stickyKey) {
+    priority *= key.startsWith('enemy_') ? 1.30 : 1.14;
+  }"""
+        new_score = """  const decay = (Number.isFinite(d0) && d0 > 0)
+    ? (0.45 + 0.55 / (1 + effDist / (d0 * 1.8)))
+    : 1.0;
+  let priority = weightedV * decay;
+  if (stickyKey && key === stickyKey) {
+    priority *= key.startsWith('enemy_') ? 1.32 : 1.28;
+  }"""
+        assert old_score in code, "Missing pmScoreCandidate decay anchor"
+        code = code.replace(old_score, new_score, 1)
+
+        old_wall = "  return canMeleeBreakObstacle(hit.obstacle) ? 5 : 16;"
+        new_wall = "  return canMeleeBreakObstacle(hit.obstacle) ? 3 : 9;"
+        assert old_wall in code, "Missing pmGetWallPenalty anchor"
+        code = code.replace(old_wall, new_wall, 1)
+    return code
+
+
 def main():
     if not os.path.isdir(EXT_ROOT):
         print(f"ERROR: Extension directory not found: {EXT_ROOT}", file=sys.stderr)
@@ -263,6 +287,7 @@ def main():
         total_lines += lines
         included += 1
         cleaned = strip_module_syntax(raw)
+        cleaned = patch_anti_jitter_module(rel, cleaned)
         cleaned = patch_rl_tactical_module(rel, cleaned)
         chunks.append(f"\n// ==================== {rel} ====================\n{cleaned}\n")
 

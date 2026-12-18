@@ -12070,10 +12070,12 @@ function pmScoreCandidate(rawDeltaV, weight, dist, wallPenalty, d0, key, stickyK
   if (rawDeltaV <= 0) return null;
   const weightedV = rawDeltaV * weight;
   const effDist = dist + wallPenalty + exposureRisk;
-  const decay = (Number.isFinite(d0) && d0 > 0) ? (1 / (1 + effDist / d0)) : 1.0;
+  const decay = (Number.isFinite(d0) && d0 > 0)
+    ? (0.45 + 0.55 / (1 + effDist / (d0 * 1.8)))
+    : 1.0;
   let priority = weightedV * decay;
   if (stickyKey && key === stickyKey) {
-    priority *= key.startsWith('enemy_') ? 1.30 : 1.14;
+    priority *= key.startsWith('enemy_') ? 1.32 : 1.28;
   }
   return { weightedV, priority };
 }
@@ -12107,7 +12109,7 @@ function pmGetWallPenalty(localPos, targetPos, playerLayer, ignoreObs = null) {
   }
   const hit = checkBulletObstacleIntersection(localPos, checkEnd, playerLayer, ignoreObs);
   if (!hit || !hit.obstacle) return 0;
-  return canMeleeBreakObstacle(hit.obstacle) ? 5 : 16;
+  return canMeleeBreakObstacle(hit.obstacle) ? 3 : 9;
 }
 function pmEvalGroundLoot(loot, sense, localPos, nearestEnemyDist, allLoots, now) {
   const id = String(loot.type || '');
