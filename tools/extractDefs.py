@@ -30,6 +30,8 @@ def resolve_shared_dir(cli_path=None):
         ROOT.parent / "shared",
         ROOT.parent / "tailored-survev-sourcecode" / "shared",
         ROOT.parent / "survev-master" / "shared",
+        ROOT.parent.parent / "tailored-survev-sourcecode" / "shared",
+        ROOT.parent.parent / "survev-master" / "shared",
     ):
         if cand.is_dir():
             return cand

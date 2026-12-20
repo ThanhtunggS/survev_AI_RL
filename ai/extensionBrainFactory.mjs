@@ -11517,64 +11517,69 @@ const US_GUN_SCORES = {
   m93r_dual: 72,
   mac10: 74,
 
-  // Tier C — Early / Situational Weapons (82 - 94, < 100 -> Potato Reroll)
+  // Tier C — Early / Situational Weapons (82 - 92, < 100 -> Potato Reroll)
   p30l: 82,
-  sw500: 84,
   m1a1: 86,
   glock_dual: 88,
   ots38_dual: 90,
   dp28: 92,
-  deagle: 94,
 
   // Tier B — Solid Mid-Tier Main Weapons (102 - 134, >= 100 -> Keeper)
   famas: 102,
   groza: 106,
-  m870: 110,
-  ak47: 114,
-  hk416: 118,
-  imbel: 120,
-  vss: 122,
-  m39: 124,
-  mp220: 126,
-  model94: 126,
-  spas12: 130,
-  grozas: 132,
-  potato_cannon: 134,
+  sw500: 108,
+  deagle: 112,
+  ak47: 116,
+  hk416: 120,
+  imbel: 122,
+  vss: 126,
+  grozas: 134,
 
-  // Tier A — Strong Meta Rifles, Shotguns, DMRs & Quick-Switch Snipers (138 - 170)
-  bar: 138,
-  mk12: 140,
+  // Tier A — Strong Rifles, DMRs & Duals (138 - 158)
+  m39: 138,
+  potato_cannon: 140,
   p30l_dual: 142,
-  deagle_dual: 144,
+  bar: 144,
   mkg45: 146,
-  scout_elite: 148,
+  mk12: 148,
   scar: 150,
   l86: 152,
-  blr: 154,
-  svd: 154,
-  qbb97: 156,
-  garand: 158,
-  m1014: 160,
-  an94: 162,
-  scorpion: 166,
-  spas16: 168,
-  mosin: 168,
+  qbb97: 154,
+  an94: 156,
+  scorpion: 158,
 
-  // Tier S — Elite / Mythic / Airdrop Weapons & Top Quick-Switch Snipers (172 - 200)
-  vector45: 172,
-  m4a1: 176,
-  vector: 178,
-  saiga: 180,
-  ash12: 182,
-  potato_smg: 184,
-  sv98: 186,
-  scarssr: 190,
-  barrett: 194,
-  m249: 195,
-  usas: 196,
-  potato_lmg: 198,
-  awc: 199,
-  pkp: 200
+  // Tier A+ — High-Burst Quick-Swap Shotguns/Snipers & Meta Autos (160 - 176)
+  deagle_dual: 160,
+  vector45: 162,
+  model94: 163,
+  svd: 164,
+  svd_winter: 164,
+  m4a1: 165,
+  vector: 166,
+  ash12: 168,
+  scout_elite: 169,
+  mp220: 170,
+  m870: 172,
+  blr: 174,
+  garand: 176,
+
+  // Tier S — Elite / Mythic / Airdrop Weapons & Top Quick-Switch Snipers/Shotguns (178 - 200)
+  potato_smg: 178,
+  m1014: 180,
+  spas12: 182,
+  mosin: 185,
+  saiga: 186,
+  m249: 187,
+  scarssr: 189,
+  spas16: 190,
+  potato_lmg: 191,
+  usas: 192,
+  pkp: 193,
+  barrett: 195,
+  sv98: 197,
+  sv98_winter: 197,
+  awc: 200,
+  awc_winter: 200
 };
 
 // Bolt-action / lever-action / heavy snipers prioritized for Pro Quick-Switch (Gun Swap) loadouts
@@ -11584,9 +11589,11 @@ const US_SNIPER_GUNS = new Set([
   'blr',
   'mosin',
   'sv98',
+  'sv98_winter',
   'scarssr',
   'barrett',
-  'awc'
+  'awc',
+  'awc_winter'
 ]);
 const US_MELEE_SCORES = {
   fists: 5,
@@ -11853,13 +11860,16 @@ function usComputeDynamicTeamLeash(sense, aliveTeammates, downedTeammates, enemi
 const US_QUICK_SWAP_GUNS = new Set([
   'mosin',
   'sv98',
+  'sv98_winter',
   'awc',
+  'awc_winter',
   'potato_cannon',
   'scout_elite',
   'barrett',
   'm870',
   'blr',
   'spas12',
+  'spas16',
   'model94',
   'sw500',
   'usas'
@@ -16115,6 +16125,7 @@ function acPreEvaluate(ctx) {
     }
   }
 
+  let nearestEnemyHardWall = false;
   if (nearestSameFloorEnemy) {
     const hit = checkBulletObstacleIntersection(localPos, nearestSameFloorEnemy.pos, playerLayer);
     const hardWall = !!(hit && hit.obstacle && (
@@ -16122,6 +16133,7 @@ function acPreEvaluate(ctx) {
       (hit.obstacle.isDoor && !hit.obstacle.door?.open) ||
       !hit.obstacle.destructible
     ));
+    nearestEnemyHardWall = hardWall;
     const eDist = nearestSameFloorEnemy.dist;
 
     if (hasAnyGunAmmo) {
@@ -16355,6 +16367,7 @@ function acPreEvaluate(ctx) {
     allLines,
     nearestThreatDist,
     enemyHasDirectLOS,
+    nearestEnemyHardWall,
     tookRecentDamage
   };
 }
@@ -16373,6 +16386,7 @@ function acExecuteActionLayer(ctx, moveOrder, moveRes, preEval) {
     chosenLine,
     nearestThreatDist,
     enemyHasDirectLOS,
+    nearestEnemyHardWall,
     tookRecentDamage
   } = preEval;
 
@@ -16577,9 +16591,31 @@ function acExecuteActionLayer(ctx, moveOrder, moveRes, preEval) {
     };
   }
 
+  // Principled combat-readiness predicate (only pull gun when genuinely ready/forced to fight, NOT merely because an enemy exists 40u behind walls!)
+  // Exact Survev server melee hitbox reach: offsetDist + attack.rad (never swing at thin air out of range!)
+  const maxBreachReach = Math.max(1.35, (sense.melee.offsetDist || 1.35) + (sense.melee.radius || 0.9) - 0.04);
+  const imminentCombat = !!(
+    effectiveChosenLine ||
+    enemyHasDirectLOS ||
+    tookRecentDamage ||
+    (nearestThreatDist <= 16 && !nearestEnemyHardWall) ||
+    nearestThreatDist <= 10
+  );
+  const isActivelyBreaking = !!(
+    (moveRes?.breachObstacle && moveRes.breachObstacle.active && !moveRes.breachObstacle.dead) ||
+    (moveRes?.containerObs && !moveRes.containerWallBetween && moveRes.containerSurfDist <= maxBreachReach + 2.0) ||
+    (moveRes?.specialObs && moveRes.specialNeed?.mode === 'melee' && !moveRes.specialWallBetween && moveRes.specialSurfDist <= maxBreachReach + 2.0)
+  );
+
   // Proactive hot-swap out of an empty active gun when another slot is loaded near danger (respects Pattern 3 No-Slow flick!)
   const inNoSlowFlickGuard = acQuickSwapReturnSlot !== null && now < acQuickSwapReturnAt;
-  if (!inNoSlowFlickGuard && anyLoadedGun && (!sense.activeGun || sense.activeGun.ammo <= 0) && nearestThreatDist < 42 && sense.activeSlot !== anyLoadedGun.slot) {
+  const holdingEmptyGun = sense.activeSlot <= 1 && (!sense.activeGun || sense.activeGun.ammo <= 0);
+  if (
+    !inNoSlowFlickGuard &&
+    anyLoadedGun &&
+    sense.activeSlot !== anyLoadedGun.slot &&
+    ((holdingEmptyGun && nearestThreatDist < 42) || imminentCombat)
+  ) {
     acEquipWithLock(anyLoadedGun.slot, sense, now, 1100);
   }
 
@@ -16680,9 +16716,7 @@ function acExecuteActionLayer(ctx, moveOrder, moveRes, preEval) {
   }
 
   // PRIORITY 4 — Path Breach & Container Smashing / Lowest-Priority Adrenaline Boost / Ready Gun
-  const canSwingMelee = !enemyHasDirectLOS && !tookRecentDamage && !effectiveChosenLine && nearestThreatDist > 26;
-  // Exact Survev server melee hitbox reach: offsetDist + attack.rad (never swing at thin air out of range!)
-  const maxBreachReach = Math.max(1.35, (sense.melee.offsetDist || 1.35) + (sense.melee.radius || 0.9) - 0.04);
+  const canSwingMelee = !imminentCombat;
 
   if (canSwingMelee && moveRes?.breachObstacle && moveRes.breachObstacle.active && !moveRes.breachObstacle.dead && moveRes.breachObstacle.pos) {
     const bSurf = getClosestPointOnObstacle(moveRes.breachObstacle, localPos);
@@ -16867,11 +16901,15 @@ function acExecuteActionLayer(ctx, moveOrder, moveRes, preEval) {
     allUsableGunsFull &&
     (!activeStop || (activeStop.kind !== 'loot' && activeStop.kind !== 'special' && activeStop.kind !== 'puzzle') || activeStopDist > 8);
 
+  const wantsReadyGun =
+    imminentCombat ||
+    (!isActivelyBreaking && ((nearestThreatDist <= 34 && !nearestEnemyHardWall) || (activeStop && activeStop.cat === 'CAT_11')));
+
   if (safeToHolsterForSprint) {
     if (sense.activeSlot !== 2) {
       aiEquipSlot(2, sense.activeSlot, now);
     }
-  } else if (!inNoSlowFlickGuard && now >= acGunSwapLockUntil && anyLoadedGun && sense.activeSlot !== anyLoadedGun.slot && nearestThreatDist <= 42) {
+  } else if (!inNoSlowFlickGuard && now >= acGunSwapLockUntil && anyLoadedGun && sense.activeSlot !== anyLoadedGun.slot && wantsReadyGun) {
     acEquipWithLock(anyLoadedGun.slot, sense, now, 1100);
   }
 

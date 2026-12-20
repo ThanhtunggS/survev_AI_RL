@@ -12,9 +12,21 @@ import re
 import sys
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-EXT_ROOT = os.path.abspath(
-    os.environ.get("SURVEV_EXT_DIR", os.path.join(ROOT_DIR, "..", "survev_freefireaim_extension"))
-)
+_EXT_ENV = os.environ.get("SURVEV_EXT_DIR")
+if _EXT_ENV:
+    EXT_ROOT = os.path.abspath(_EXT_ENV)
+else:
+    EXT_ROOT = next(
+        (
+            os.path.abspath(p)
+            for p in (
+                os.path.join(ROOT_DIR, "..", "survev_freefireaim_extension"),
+                os.path.join(ROOT_DIR, "..", "..", "survev_freefireaim_extension"),
+            )
+            if os.path.isdir(p)
+        ),
+        os.path.abspath(os.path.join(ROOT_DIR, "..", "..", "survev_freefireaim_extension")),
+    )
 OUT_PATH = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "ai", "extensionBrainFactory.mjs")
 )

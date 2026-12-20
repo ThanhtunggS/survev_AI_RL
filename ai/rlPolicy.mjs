@@ -44,15 +44,18 @@ const LIDAR_RAYS = 16;
 const LIDAR_MAX_RANGE = 24.0;
 
 const GUN_TIER_FALLBACK = {
-    pkp: 200, awc: 199, potato_lmg: 198, usas: 196, m249: 195, barrett: 194,
-    scarssr: 190, sv98: 186, potato_smg: 184, ash12: 182, saiga: 180,
-    vector: 178, m4a1: 176, vector45: 172, mosin: 168, spas16: 168,
-    scorpion: 166, an94: 162, m1014: 160, garand: 158, qbb97: 156,
-    svd: 154, blr: 154, l86: 152, scar: 150, scout_elite: 148,
-    mkg45: 146, deagle_dual: 144, p30l_dual: 142, mk12: 140, bar: 138,
-    potato_cannon: 134, grozas: 132, spas12: 130, model94: 126, mp220: 126,
-    m39: 124, vss: 122, imbel: 120, hk416: 118, ak47: 114, m870: 110,
-    groza: 106, famas: 102, deagle: 94, dp28: 92, mac10: 74, mp5: 68, ump9: 64,
+    awc: 200, awc_winter: 200, sv98: 197, sv98_winter: 197, barrett: 195, pkp: 193,
+    usas: 192, potato_lmg: 191, spas16: 190, scarssr: 189, m249: 187, saiga: 186,
+    mosin: 185, spas12: 182, m1014: 180, potato_smg: 178,
+    garand: 176, blr: 174, m870: 172, mp220: 170, scout_elite: 169, ash12: 168,
+    vector: 166, m4a1: 165, svd: 164, svd_winter: 164, model94: 163, vector45: 162,
+    deagle_dual: 160,
+    scorpion: 158, an94: 156, qbb97: 154, l86: 152, scar: 150, mk12: 148,
+    mkg45: 146, bar: 144, p30l_dual: 142, potato_cannon: 140, m39: 138,
+    grozas: 134, vss: 126, imbel: 122, hk416: 120, ak47: 116, deagle: 112,
+    sw500: 108, groza: 106, famas: 102,
+    dp28: 92, ots38_dual: 90, glock_dual: 88, m1a1: 86, p30l: 82,
+    mac10: 74, m93r_dual: 72, mp5: 68, ump9: 64,
 };
 
 function sanitizeNum(v, fallback = 0) {
