@@ -4,7 +4,7 @@
 import readline from "readline";
 import { GAME_CONFIG, PROTOCOL_VERSION } from "./defsData.mjs";
 import { startMockServer } from "./mockServer.mjs";
-import { fetchSiteInfo, findGame, findTeamGame, IntegratedWebSocket } from "./ws.mjs";
+import { fetchSiteInfo, findGame, findTeamGame, httpPostJson, IntegratedWebSocket } from "./ws.mjs";
 import { WsBotClient } from "./wsBotClient.mjs";
 import { DEFAULT_RL_POLICY_PATH, RlPolicyModel } from "./ai/rlPolicy.mjs";
 
@@ -68,6 +68,7 @@ Options:
   --rl-trainer <url>      URL PPO Trainer HTTP (vd http://127.0.0.1:8765)
   --rl-disabled           Tắt điều chỉnh RL (dùng trọng số cố định 1.0x)
   --pure-teams            Ghép team thuần qua /team_v2 (autoFill=false) cho Duo/Squad
+  --telemetry-api <url>   Gửi telemetry trực tiếp về API Sàn đấu (/api/ai_telemetry)
   --ws-impl <mode>        WebSocket transport: integrated | native (mặc định: "integrated")
   --self-test             Chạy kiểm tra offline WebSocket & AI end-to-end
   --verbose               In thêm log chi tiết kết nối / rời trận
@@ -109,6 +110,7 @@ function parseArgs(argv) {
         rlTrainer: "",
         rlDisabled: false,
         pureTeams: false,
+        telemetryApi: "",
         wsImpl: "integrated",
         selfTest: false,
         verbose: false,
@@ -160,6 +162,7 @@ function parseArgs(argv) {
             case "--rl-trainer": opts.rlTrainer = next() || ""; break;
             case "--rl-disabled": opts.rlDisabled = true; break;
             case "--pure-teams": opts.pureTeams = true; break;
+            case "--telemetry-api": opts.telemetryApi = next() || ""; break;
             case "--ws-impl": opts.wsImpl = next() || "integrated"; break;
             case "--self-test": opts.selfTest = true; break;
             case "--verbose": opts.verbose = true; break;
@@ -848,11 +851,61 @@ async function main() {
         if (typeof statsTimer.unref === "function") statsTimer.unref();
     }
 
+    const telemetryTargetApi = (opts.telemetryApi || (!opts.mock ? opts.api : "") || "").replace(/\/+$/, "");
+    let telemetryTimer = null;
+    let telemetryDisabled = !telemetryTargetApi || !/^https?:\/\//i.test(telemetryTargetApi);
+    let telemetryBusy = false;
+    if (!telemetryDisabled) {
+        const pushTelemetry = () => {
+            if (shuttingDown || telemetryDisabled || telemetryBusy) return;
+            const batch = [];
+            for (let i = 0; i < botSlots.length; i++) {
+                const slot = botSlots[i];
+                if (!slot.bot) continue;
+                const snap = slot.bot.getStatusSnapshot();
+                if (!snap.joined || snap.dead || snap.gameOver) continue;
+                batch.push({
+                    playerId: snap.playerId || 0,
+                    name: snap.name,
+                    botType: snap.rlActive ? "RL V3" : "NORL",
+                    policyVersion: snap.rlVersion || 0,
+                    mode: snap.mode || "IDLE",
+                    goal: snap.goal || "",
+                    goalPos: snap.goalPos || null,
+                    pos: snap.pos || null,
+                    hp: snap.hp,
+                    kills: snap.kills || 0,
+                    weapon: snap.weapon || "fists",
+                    rlReward: snap.rlReward || 0,
+                    rlV3: snap.rlV3 || null,
+                    source: "ws-rl",
+                });
+            }
+            if (batch.length === 0) return;
+            telemetryBusy = true;
+            httpPostJson(`${telemetryTargetApi}/api/ai_telemetry`, { bots: batch }, {}, 1800)
+                .then((res) => {
+                    if (res && (res.statusCode === 404 || res.statusCode === 405 || res.statusCode === 501)) {
+                        telemetryDisabled = true;
+                    }
+                })
+                .catch(() => {
+                    // ignore transient errors so bot gameplay is never interrupted
+                })
+                .finally(() => {
+                    telemetryBusy = false;
+                });
+        };
+        telemetryTimer = setInterval(pushTelemetry, 400);
+        if (typeof telemetryTimer.unref === "function") telemetryTimer.unref();
+    }
+
     const shutdown = async () => {
         if (shuttingDown) return;
         shuttingDown = true;
         pureTeamQueue.stop();
         if (statsTimer) clearInterval(statsTimer);
+        if (telemetryTimer) clearInterval(telemetryTimer);
         for (let i = 0; i < botSlots.length; i++) {
             if (botSlots[i].rejoinTimer) {
                 clearTimeout(botSlots[i].rejoinTimer);
@@ -898,7 +951,7 @@ async function main() {
             if (start === 0 && !opts.mock && firstErr && firstErr.message && firstErr.message.indexOf("ECONNREFUSED") !== -1) {
                 emitLog(
                     "error",
-                    `Không có server Survev nào đang lắng nghe tại ${targetLabel}. Hãy chọn Mock Server (--mock) hoặc bật server local trong survev-master trước.`,
+                    `Không có server Survev nào đang lắng nghe tại ${targetLabel}. Hãy chọn Mock Server (--mock) hoặc bật server local trong tailored-survev-sourcecode trước.`,
                 );
                 if (statsTimer) clearInterval(statsTimer);
                 process.exitCode = 1;
@@ -914,7 +967,7 @@ async function main() {
             if (i === 0 && !opts.mock && err && err.message && err.message.indexOf("ECONNREFUSED") !== -1) {
                 emitLog(
                     "error",
-                    `Không có server Survev nào đang lắng nghe tại ${targetLabel}. Hãy chọn Mock Server (--mock) hoặc bật server local trong survev-master trước.`,
+                    `Không có server Survev nào đang lắng nghe tại ${targetLabel}. Hãy chọn Mock Server (--mock) hoặc bật server local trong tailored-survev-sourcecode trước.`,
                 );
                 if (statsTimer) clearInterval(statsTimer);
                 process.exitCode = 1;

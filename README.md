@@ -14,17 +14,17 @@ Bộ não AI bot Survev kiến trúc **RL Commander V3** (kết hợp **Behavior
 
 ### Cấu trúc thư mục chuẩn
 
-Để train RL trong môi trường game Survev thật (đủ map, vật phẩm, vòng bo, tòa nhà), bạn nên tải thêm **mã nguồn Survev** (`survev-master` để chạy Local Survev Server) cùng **3 repository AI** đặt chung một thư mục cha (ví dụ `survev-workspace/`):
+Để train RL trong môi trường game Survev thật (đủ map, vật phẩm, vòng bo, tòa nhà), bạn nên tải thêm **mã nguồn Sàn đấu Survev** (`tailored-survev-sourcecode`, trước đây là `survev-master`) cùng **3 repository AI** đặt chung một thư mục cha (ví dụ `survev-workspace/`):
 
 ```text
 survev-workspace/
-├── survev-master/      # Mã nguồn game Survev (để bật Local Survev Server khi train thật)
-├── AI_training/        # Launcher, PyTorch Hybrid PPO / BC Trainer & Live Web Dashboard
-├── survev_AI_NORL/     # Bot cổ điển (rule-based) làm giáo viên BC, đối thủ chuẩn & baseline
-└── survev_AI_RL/       # Repo này (bot RL Commander V3 + weights + metrics)
+├── tailored-survev-sourcecode/ # Sàn đấu Survev (Live Spectate + Bản đồ + Hub AI Telemetry)
+├── AI_training/                # Web Studio (Sơ đồ cây 2 nửa màn hình) + Trainer + Dashboard
+├── survev_AI_NORL/             # Bot cổ điển (rule-based) làm giáo viên BC, đối thủ chuẩn & baseline
+└── survev_AI_RL/               # Bot này (RL Commander V3 + Browser Bundle + weights + metrics)
 ```
 
-> - **Lưu ý:** nếu chỉ muốn test nhanh offline bằng `--mock`, bạn không bắt buộc phải tải `survev-master`, nhưng Mock Server chỉ là môi trường giả lập đơn giản — muốn train RL đạt chất lượng thật, hãy tải `survev-master` (hoặc trỏ `--url` tới một Survev server đang chạy sẵn).
+> - **Lưu ý:** nếu chỉ muốn test nhanh offline bằng `--mock`, bạn không bắt buộc phải tải `tailored-survev-sourcecode`, nhưng Mock Server chỉ là môi trường giả lập đơn giản — muốn train RL đạt chất lượng thật, hãy bật `tailored-survev-sourcecode` (hoặc trỏ `--url` tới một Survev server đang chạy sẵn / `survev.io` qua Chrome/Headless).
 > - Nếu đặt các thư mục ở vị trí khác, có thể truyền cờ `--ai-dir` / `--rl-ai-dir` hoặc đặt biến môi trường `SURVEV_AI_NORL_DIR`, `SURVEV_AI_RL_DIR`, `NODE_BIN`.
 
 ### Bước 1 — Cài đặt môi trường
@@ -102,7 +102,7 @@ python -m venv .venv
 
 #### Cách 3: Train trên Local Survev Server (`http://127.0.0.1:8000`, `region=local`)
 
-Khuyến nghị bật Local Survev Server từ mã nguồn `survev-master` trước (xem `README` của `survev-master`, cài `pnpm install` và chạy dev server trên cổng `8000`/`8001`/`3000`). Quy trình chuẩn cho **RL Commander V3** gồm **2 bước** (Bước 3A chỉ cần chạy **1 lần duy nhất** nếu train mới từ đầu):
+Khuyến nghị bật Local Survev Server từ mã nguồn `tailored-survev-sourcecode` trước (chạy `./start_local_server.sh` trên cổng `8000`/`8001`/`3000`). Quy trình chuẩn cho **RL Commander V3** gồm **2 bước** (Bước 3A chỉ cần chạy **1 lần duy nhất** nếu train mới từ đầu):
 
 ##### Bước 3A — Warm-start bằng Behavior Cloning (chỉ chạy 1 lần khi train từ `v0`)
 
@@ -246,7 +246,8 @@ Kiến trúc **RL Commander V3** đã giải phóng hoàn toàn tầng điều h
 ### Rebuild não nền hoặc `defsData.mjs` (tùy chọn cho dev)
 
 ```bash
-# Mặc định đọc ../survev_freefireaim_extension và ../survev-master/shared (hoặc truyền SURVEV_EXT_DIR / --shared)
+# Mặc định đọc ../survev_freefireaim_extension và ../tailored-survev-sourcecode/shared (hoặc truyền SURVEV_EXT_DIR / --shared)
 python3 tools/buildExtensionBrain.py
+python3 tools/buildBrowserRlBundle.py   # Xuất dist/rl_browser_bundle.js chạy Chrome/Headless/survev.io
 python3 tools/extractDefs.py
 ```

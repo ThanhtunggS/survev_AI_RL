@@ -26,7 +26,11 @@ def resolve_shared_dir(cli_path=None):
         if p.is_dir():
             return p
         raise FileNotFoundError(f"Shared directory not found: {p}")
-    for cand in (ROOT.parent / "shared", ROOT.parent / "survev-master" / "shared"):
+    for cand in (
+        ROOT.parent / "shared",
+        ROOT.parent / "tailored-survev-sourcecode" / "shared",
+        ROOT.parent / "survev-master" / "shared",
+    ):
         if cand.is_dir():
             return cand
     raise FileNotFoundError("Could not locate survev shared/ directory; pass --shared <path>")
@@ -755,7 +759,7 @@ def transpile_file(src_path: Path, dst_path: Path):
 
 def main():
     parser = argparse.ArgumentParser(description="Extract static Survev definitions into defsData.mjs")
-    parser.add_argument("--shared", help="Path to survev-master/shared directory")
+    parser.add_argument("--shared", help="Path to tailored-survev-sourcecode/shared directory")
     args = parser.parse_args()
     shared_dir = resolve_shared_dir(args.shared)
 

@@ -463,6 +463,7 @@ export class WsBotClient {
             : { rlActive: false, rlVersion: 0, rlReward: 0, rlDamageDealt: 0, rlDamageTaken: 0, rlV3: null };
 
         return {
+            playerId: this.world.activeId || 0,
             name: this.name,
             connected: this.connected,
             joined: this.world.joined,
@@ -474,6 +475,7 @@ export class WsBotClient {
             state,
             mode: (this.lastCommand && this.lastCommand.mode) || "IDLE",
             goal: (this.lastCommand && this.lastCommand.goal) || "",
+            goalPos: (this.lastCommand && this.lastCommand.goalPos) || null,
             hp: self && typeof self.health === "number" ? Math.round(self.health) : null,
             boost: self && typeof self.boost === "number" ? Math.round(self.boost) : 0,
             weapon,

@@ -697,6 +697,9 @@ export class ExtensionBrainBridge {
             ping: this.queuedPing,
             mode: st.allAutoModeLabel || "IDLE",
             goal: st.allAutoGoalLabel || "",
+            goalPos: st.allAutoGoalPos && typeof st.allAutoGoalPos.x === "number" && typeof st.allAutoGoalPos.y === "number"
+                ? { x: Number(st.allAutoGoalPos.x.toFixed(1)), y: Number(st.allAutoGoalPos.y.toFixed(1)) }
+                : null,
         };
     }
 }
