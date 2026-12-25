@@ -300,6 +300,7 @@ export class ExtensionBrainBridge {
             };
         }
         const c = this.rlController.currentCmdObj || { cmd: 0, moveDx: 0, moveDy: 0, healMode: 0 };
+        const nwp = this.brain?.state?.navNextWp;
         return {
             rlActive: !!this.rlController.enabled,
             rlVersion: this.rlController.model ? this.rlController.model.version : 0,
@@ -317,6 +318,9 @@ export class ExtensionBrainBridge {
                 healMode: c.healMode | 0,
                 healName: RL_HEAL_NAMES[c.healMode | 0] || "AUTO",
                 inBunker: !!this.rlController.inBunker,
+                navNextWp: (nwp && typeof nwp.x === "number" && typeof nwp.y === "number")
+                    ? { x: Number(nwp.x.toFixed(1)), y: Number(nwp.y.toFixed(1)) }
+                    : null,
             },
         };
     }

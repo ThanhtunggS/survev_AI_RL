@@ -703,6 +703,7 @@ export class RlBotController {
         this.prevHealMode = 0;
         this.prevLogProb = 0;
         this.prevValue = 0;
+        this.prevPolicyVersion = 0;
         this.currentCmdObj = {
             cmd: 0,
             moveDx: 0,
@@ -928,6 +929,7 @@ export class RlBotController {
             this.episodeSteps += 1;
             this.transitionQueue.push({
                 botId: this.botId,
+                policyVersion: this.prevPolicyVersion,
                 obs: this.prevObs,
                 validCmdMask: this.prevValidMask,
                 cmd: this.prevCmd,
@@ -953,6 +955,7 @@ export class RlBotController {
         this.prevHealMode = out.healMode;
         this.prevLogProb = out.logProb;
         this.prevValue = out.value;
+        this.prevPolicyVersion = (this.model && this.model.version) | 0;
 
         let targetEntityId = 0;
         const v3Cand = typeof brain.getRlV3Candidates === "function" ? brain.getRlV3Candidates() : null;
@@ -1039,6 +1042,7 @@ export class RlBotController {
             this.episodeSteps += 1;
             this.transitionQueue.push({
                 botId: this.botId,
+                policyVersion: this.prevPolicyVersion,
                 obs: this.prevObs,
                 validCmdMask: this.prevValidMask,
                 cmd: this.prevCmd,

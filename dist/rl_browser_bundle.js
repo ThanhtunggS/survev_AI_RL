@@ -11990,7 +11990,7 @@ function usClassifyContainer(obs) {
     return { kind: 'none', baseScore: 0, d0: US_CATEGORY_D0.CAT_10_LOW, isAirdrop: false };
   }
   if (usIsPotatoObstacle(obs)) {
-    return { kind: 'none', baseScore: 0, d0: US_CATEGORY_D0.CAT_10_LOW, isAirdrop: false };
+    return { kind: 'potato', baseScore: 76, d0: US_CATEGORY_D0.CAT_10_HIGH, isAirdrop: false };
   }
   const id = String(obs.type);
   // Strict exclusion of explosive barrels/ovens/stoves/panels and hard-plated obstacles
@@ -15093,7 +15093,7 @@ function mcRunAStarMove(ctx, targetPos, goalKey, targetLayer, ignoreObs, wantsMo
   let moveAngle = nav.angle;
   let shouldMoveNow = true;
   const trueMeleeHitReach = (ctx.sense.melee.offsetDist || 1.35) + (ctx.sense.melee.radius || 0.9);
-  const meleeStopReach = Math.max(1.22, trueMeleeHitReach - 0.35);
+  const meleeStopReach = pcComputeContainerStopDist(ctx.sense.melee);
 
   if (nav.breachObstacle && !ctx.sense.isReloading && !ctx.sense.isHealing) {
     const bSurf = getClosestPointOnObstacle(nav.breachObstacle, ctx.localPos);
@@ -15118,7 +15118,7 @@ function mcRunAStarMove(ctx, targetPos, goalKey, targetLayer, ignoreObs, wantsMo
     !nav.isStairTransition &&
     nav.atSnappedEndpoint &&
     goalKey &&
-    (goalKey.startsWith('loot_') || goalKey.startsWith('obs_') || goalKey.startsWith('special_') || goalKey.startsWith('puzzle_') || goalKey.startsWith('airdrop_obs_') || goalKey.startsWith('airdrop_arm_')) &&
+    (goalKey.startsWith('loot_') || goalKey.startsWith('airdrop_obs_') || goalKey.startsWith('airdrop_arm_')) &&
     Math.hypot(targetPos.x - ctx.localPos.x, targetPos.y - ctx.localPos.y) <= 2.05
   ) {
     shouldMoveNow = false;
@@ -15483,14 +15483,16 @@ function mcExecuteMovementOrder(moveOrder, ctx, preEval) {
     const surfPt = front ? front.surfPt : { x: stop.pos.x, y: stop.pos.y, dist: Math.hypot(stop.pos.x - ctx.localPos.x, stop.pos.y - ctx.localPos.y) };
     const wallBetween = diffFloor ? true : !!checkBulletObstacleIntersection(ctx.localPos, front ? front.rayPoint : surfPt, ctx.playerLayer, obs);
     const navTarget = (diffFloor || wallBetween) ? stop.pos : { x: surfPt.x, y: surfPt.y };
-    const stopDist = Math.max(1.22, (ctx.sense.melee.offsetDist || 1.35) + (ctx.sense.melee.radius || 0.9) - 0.35);
-    const wantsMove = diffFloor || wallBetween || surfPt.dist > stopDist;
+    const surfAng = normalizeAngle(Math.atan2(surfPt.y - ctx.localPos.y, surfPt.x - ctx.localPos.x) - (ctx.sense.melee.offsetAngle || 0));
+    const stopDist = pcComputeContainerStopDist(ctx.sense.melee);
+    const meleeHitsNow = !diffFloor && !wallBetween && pcCanServerMeleeHitObstacle(ctx.localPos, surfAng, ctx.sense.melee, obs, 0.06);
+    const meleeSolidHit = !diffFloor && !wallBetween && pcCanServerMeleeHitObstacle(ctx.localPos, surfAng, ctx.sense.melee, obs, 0.42);
+    const wantsMove = diffFloor || wallBetween || (!meleeSolidHit && surfPt.dist > stopDist) || (!meleeHitsNow && surfPt.dist > 1.12);
 
     state.allAutoGoalPos = diffFloor ? stop.pos : { x: surfPt.x, y: surfPt.y };
     const nav = mcRunAStarMove(ctx, navTarget, stop.key, stop.layer, diffFloor ? null : obs, wantsMove, false);
     if (nav.unreachable) wmMarkUnreachable(stop.key, ctx.now, 16000);
 
-    const surfAng = normalizeAngle(Math.atan2(surfPt.y - ctx.localPos.y, surfPt.x - ctx.localPos.x) - (ctx.sense.melee.offsetAngle || 0));
     result = {
       navAngle: nav.angle,
       breachObstacle: (nav.breachObstacle && nav.breachObstacle !== obs) ? nav.breachObstacle : null,
@@ -15499,10 +15501,11 @@ function mcExecuteMovementOrder(moveOrder, ctx, preEval) {
       meleeAngle: 0,
       meleeDist: 999,
       meleeReach: 3.25,
-      containerSurfDist: wallBetween ? 999 : surfPt.dist,
+      containerSurfDist: wallBetween ? 999 : (meleeHitsNow ? Math.min(surfPt.dist, 1.50) : surfPt.dist),
       containerSurfAngle: surfAng,
       containerWallBetween: wallBetween,
-      containerObs: obs
+      containerObs: obs,
+      containerMeleeHits: meleeHitsNow
     };
   } else if (stop.kind === 'special' && stop.obsRef) {
     const obs = stop.obsRef;
@@ -15547,11 +15550,19 @@ function mcExecuteMovementOrder(moveOrder, ctx, preEval) {
     const surfPt = front ? front.surfPt : { x: stop.pos.x, y: stop.pos.y, dist: Math.hypot(stop.pos.x - ctx.localPos.x, stop.pos.y - ctx.localPos.y) };
     const wallBetween = diffFloor ? true : !!checkBulletObstacleIntersection(ctx.localPos, front ? front.rayPoint : surfPt, ctx.playerLayer, obs);
     const navTarget = (diffFloor || wallBetween) ? stop.pos : { x: surfPt.x, y: surfPt.y };
-    const interactDist = Math.max(1.35, (obs.button?.interactionRad || 1.2) + 0.55);
-    const wantsMove = diffFloor || wallBetween || surfPt.dist > interactDist;
+    const interactDist = pcComputeButtonStopDist(obs);
+    const canInteractNow = !diffFloor && !wallBetween && pcCanServerInteractObstacle(ctx.localPos, obs, 1.0, 0.05);
+    const wantsMove = diffFloor || wallBetween || (!canInteractNow && surfPt.dist > interactDist);
 
     state.allAutoGoalPos = diffFloor ? stop.pos : { x: surfPt.x, y: surfPt.y };
-    const nav = mcRunAStarMove(ctx, navTarget, stop.key, stop.layer, diffFloor ? null : obs, wantsMove, false);
+    let nav;
+    if (!diffFloor && !wallBetween && wantsMove && surfPt.dist <= 3.0) {
+      const dAng = Math.atan2(surfPt.y - ctx.localPos.y, surfPt.x - ctx.localPos.x);
+      navApplyBotMovement(dAng, true, ctx.now);
+      nav = { angle: dAng, breachObstacle: null, unreachable: false, stuckTargetAbort: false, isStairTransition: false, atSnappedEndpoint: false };
+    } else {
+      nav = mcRunAStarMove(ctx, navTarget, stop.key, stop.layer, diffFloor ? null : obs, wantsMove, false);
+    }
     if (nav.unreachable) wmMarkUnreachable(stop.key, ctx.now, 16000);
 
     const lookAng = Math.atan2(surfPt.y - ctx.localPos.y, surfPt.x - ctx.localPos.x);
@@ -16696,7 +16707,7 @@ function acExecuteActionLayer(ctx, moveOrder, moveRes, preEval) {
     }
   }
 
-  if (canSwingMelee && moveRes?.containerObs && !moveRes.containerWallBetween && moveRes.containerSurfDist <= maxBreachReach) {
+  if (canSwingMelee && moveRes?.containerObs && !moveRes.containerWallBetween && (moveRes.containerMeleeHits || moveRes.containerSurfDist <= maxBreachReach || pcCanServerMeleeHitObstacle(localPos, moveRes.containerSurfAngle, sense.melee, moveRes.containerObs, 0.04))) {
     if (sense.activeSlot !== 2) {
       aiEquipSlot(2, sense.activeSlot, now);
     }
@@ -16813,7 +16824,7 @@ function acExecuteActionLayer(ctx, moveOrder, moveRes, preEval) {
 
   // Puzzle / Vault Switch Interaction (Press F inside interaction radius)
   if (moveRes?.puzzleObs && moveRes.puzzleObs.active && !moveRes.puzzleObs.dead && moveRes.puzzleObs.button?.canUse && !moveRes.puzzleObs.button.onOff && !moveRes.puzzleWallBetween) {
-    const pReach = Math.max(2.35, (moveRes.puzzleObs.button.interactionRad || 1.2) + 1.05);
+    const pReach = pcComputeButtonPressReach(moveRes.puzzleObs);
     if (moveRes.puzzleSurfDist <= pReach) {
       if (aiSendLoot(now)) {
         wmRecordPickupAttempt(activeStop.key, now, 10);
@@ -17264,12 +17275,57 @@ function buildRlV3Candidates(ctx, preEval) {
   lootRaw.sort((a, b) => b._sortScore - a._sortScore);
   const lootSlots = lootRaw.slice(0, 6);
 
-  // 2. Top-4 Break / Puzzle / Airdrop-Unlock Candidates
+  // 2. Top-4 Break / Puzzle / Airdrop-Unlock / Potato Candidates
   const breakRaw = [];
   const obsList = Array.isArray(ctx.obstacles) ? ctx.obstacles : [];
+  const bldsAll = Array.isArray(ctx.buildings) ? ctx.buildings : [];
+  const emittedPuzzleBtnIds = new Set();
+  const isWoodsMap = !!(sense.map && String(sense.map.name || '').toLowerCase().includes('woods'));
+
+  // 2a. Exact next-step puzzle buttons via SURVEV_PUZZLE_DB (Hydra, Club, Egg, Storm, Eye...)
+  for (let i = 0; i < bldsAll.length; i++) {
+    const b = bldsAll[i];
+    const pz = usResolveNextPuzzleTarget(b, obsList, isWoodsMap);
+    if (!pz || !pz.obs || !pz.obs.pos) continue;
+    const o = pz.obs;
+    const d = Math.hypot(o.pos.x - localPos.x, o.pos.y - localPos.y);
+    if (d > maxRange) continue;
+    const layer = typeof o.layer === 'number' ? o.layer : 0;
+    const diffFloor = !isSameLayer(layer, playerLayer);
+    if (diffFloor && d > 24.0) continue;
+    const key = `puzzle_${o.__id}`;
+    if (wmIsUnreachable(key, now)) continue;
+    if (!sense.gas?.inGas && !wmIsPointSafeFromGas(o.pos, sense.gas, 5.0)) continue;
+    const rawVal = pz.stepIdx > 1 ? 96 : 84;
+    const blocked = diffFloor ? 1 : (d > 3.5 && checkBulletObstacleIntersection(localPos, o.pos, playerLayer, o) ? 1 : 0);
+    const val = rawVal * (1 / (1 + (d + (blocked ? 6 : 0)) / 32)) * (diffFloor ? 0.42 : 1.0);
+    emittedPuzzleBtnIds.add(o.__id);
+    breakRaw.push({
+      id: o.__id,
+      key,
+      kind: 'puzzle',
+      subKind: 'puzzle_step',
+      adState: null,
+      obsRef: o,
+      buildingRef: b,
+      pos: { x: o.pos.x, y: o.pos.y },
+      layer,
+      isSameFloor: !diffFloor,
+      dx: (o.pos.x - localPos.x) / maxRange,
+      dy: (o.pos.y - localPos.y) / maxRange,
+      dist: d,
+      valueNorm: clamp(rawVal / 120, 0, 1),
+      blocked,
+      label: `PUZZLE ${pz.stepIdx}/${pz.totalSteps}: ${String(pz.pieceName || 'BTN').toUpperCase()}`,
+      modeLabel: 'PUZZLE',
+      _sortScore: val,
+    });
+  }
+
   for (let i = 0; i < obsList.length; i++) {
     const o = obsList[i];
     if (!o || !o.active || o.dead || !o.pos) continue;
+    if (emittedPuzzleBtnIds.has(o.__id)) continue;
     const d = Math.hypot(o.pos.x - localPos.x, o.pos.y - localPos.y);
     if (d > maxRange) continue;
     const layer = typeof o.layer === 'number' ? o.layer : 0;
@@ -17286,7 +17342,11 @@ function buildRlV3Candidates(ctx, preEval) {
       key = `ad_unlock_${o.__id}`;
       rawVal = 115;
       adState = adUnlock;
-    } else if (o.isButton && o.button && o.button.canUse && !o.button.onOff) {
+    } else if (usIsDoorOpenButton(o)) {
+      kind = 'puzzle';
+      key = `puzzle_${o.__id}`;
+      rawVal = 78;
+    } else if (o.isButton && !o.isPuzzlePiece && o.button && o.button.canUse && !o.button.onOff) {
       kind = 'puzzle';
       key = `puzzle_${o.__id}`;
       rawVal = 78;
@@ -17336,7 +17396,7 @@ function buildRlV3Candidates(ctx, preEval) {
     let curBld = null;
     for (let i = 0; i < blds.length; i++) {
       const b = blds[i];
-      if (!b || b.dead) continue;
+      if (!pcIsBuildingOnPlayerLayer(b, playerLayer)) continue;
       const bnd = rlExtractBoxBounds(b);
       if (!bnd) continue;
       if (localPos.x >= bnd.min.x - 0.5 && localPos.x <= bnd.max.x + 0.5 && localPos.y >= bnd.min.y - 0.5 && localPos.y <= bnd.max.y + 0.5) {
@@ -17586,6 +17646,94 @@ function buildRlV3MoveOrder(ctx, preEval, v3Cand) {
   };
 }
 
+// ==================== 1:1 Server Physics Contract (Single Source of Truth) ====================
+// Exact mirrors of tailored-survev-sourcecode/server/src/game/weaponManager.ts (getMeleeCollider)
+// and server/src/game/objects/player.ts (getInteractableObstacles).
+// Zero external dependencies; works both as ESM imports and embedded inside extensionBrainFactory.mjs.
+function pcSameLayer(a, b) {
+  const la = typeof a === 'number' ? a : 0;
+  const lb = typeof b === 'number' ? b : 0;
+  return la === lb || (la & 2) !== 0 || (lb & 2) !== 0;
+}
+function pcIsBuildingOnPlayerLayer(b, playerLayer) {
+  return !!(b && !b.dead && pcSameLayer(b.layer || 0, playerLayer));
+}
+function pcGetMeleeCollider(playerPos, aimAngle, meleeOffsetX, meleeOffsetY, meleeRad, playerScale = 1.0) {
+  const ox = (typeof meleeOffsetX === 'number' ? meleeOffsetX : 1.35) + (playerScale - 1.0);
+  const oy = typeof meleeOffsetY === 'number' ? meleeOffsetY : 0;
+  const cos = Math.cos(aimAngle);
+  const sin = Math.sin(aimAngle);
+  const cx = playerPos.x + ox * cos - oy * sin;
+  const cy = playerPos.y + ox * sin + oy * cos;
+  return {
+    pos: { x: cx, y: cy },
+    rad: (typeof meleeRad === 'number' && meleeRad > 0) ? meleeRad : 0.9,
+  };
+}
+function pcCircleIntersectsObs(cx, cy, rad, obs) {
+  if (!obs) return false;
+  const col = obs.collider;
+  if (col && col.type === 1 && col.min && col.max) {
+    const qx = cx < col.min.x ? col.min.x : (cx > col.max.x ? col.max.x : cx);
+    const qy = cy < col.min.y ? col.min.y : (cy > col.max.y ? col.max.y : cy);
+    return Math.hypot(cx - qx, cy - qy) <= rad;
+  }
+  if (col && col.type === 0 && col.pos && typeof col.rad === 'number') {
+    return Math.hypot(cx - col.pos.x, cy - col.pos.y) <= rad + col.rad;
+  }
+  if (obs.pos && typeof obs.rad === 'number' && obs.rad > 0) {
+    return Math.hypot(cx - obs.pos.x, cy - obs.pos.y) <= rad + obs.rad;
+  }
+  return false;
+}
+function pcCanServerMeleeHitObstacle(playerPos, aimAngle, meleeSense, obs, margin = 0.08, playerScale = 1.0) {
+  if (!playerPos || !obs) return false;
+  const offX = (meleeSense && typeof meleeSense.offsetX === 'number')
+    ? meleeSense.offsetX
+    : ((meleeSense && typeof meleeSense.offsetDist === 'number') ? meleeSense.offsetDist : 1.35);
+  const offY = (meleeSense && typeof meleeSense.offsetY === 'number') ? meleeSense.offsetY : 0;
+  const mRad = (meleeSense && typeof meleeSense.radius === 'number' && meleeSense.radius > 0) ? meleeSense.radius : 0.9;
+  const meleeCol = pcGetMeleeCollider(playerPos, aimAngle, offX, offY, mRad, playerScale);
+  return pcCircleIntersectsObs(meleeCol.pos.x, meleeCol.pos.y, Math.max(0.15, meleeCol.rad - margin), obs);
+}
+function pcComputeContainerStopDist(meleeSense) {
+  const offD = (meleeSense && typeof meleeSense.offsetDist === 'number') ? meleeSense.offsetDist : 1.35;
+  const mRad = (meleeSense && typeof meleeSense.radius === 'number' && meleeSense.radius > 0) ? meleeSense.radius : 0.9;
+  return Math.max(1.15, offD + mRad - 0.55);
+}
+function pcCanServerInteractObstacle(playerPos, obs, playerRad = 1.0, margin = 0.05) {
+  if (!playerPos || !obs || obs.dead) return false;
+  if (obs.isButton && obs.button && obs.button.isVat) {
+    if (!obs.pos) return false;
+    const iRad = typeof obs.interactionRad === 'number'
+      ? obs.interactionRad
+      : (typeof obs.button.interactionRad === 'number' ? obs.button.interactionRad : 0.2);
+    const scale = typeof obs.scale === 'number' ? obs.scale : 1.0;
+    return Math.hypot(playerPos.x - obs.pos.x, playerPos.y - obs.pos.y) + playerRad < iRad * scale - margin;
+  }
+  const iRad = (typeof obs.interactionRad === 'number' && obs.interactionRad > 0)
+    ? obs.interactionRad
+    : ((obs.button && typeof obs.button.interactionRad === 'number' && obs.button.interactionRad > 0)
+        ? obs.button.interactionRad
+        : 0);
+  if (iRad > 0) {
+    return pcCircleIntersectsObs(playerPos.x, playerPos.y, Math.max(0.05, iRad + playerRad - margin), obs);
+  }
+  return false;
+}
+function pcComputeButtonStopDist(obs) {
+  const rawBtnRad = (obs && obs.button && typeof obs.button.interactionRad === 'number')
+    ? obs.button.interactionRad
+    : ((obs && typeof obs.interactionRad === 'number' && obs.interactionRad > 0) ? obs.interactionRad : 0.2);
+  return Math.max(0.75, rawBtnRad + 0.72);
+}
+function pcComputeButtonPressReach(obs) {
+  const rawBtnRad = (obs && obs.button && typeof obs.button.interactionRad === 'number')
+    ? obs.button.interactionRad
+    : ((obs && typeof obs.interactionRad === 'number' && obs.interactionRad > 0) ? obs.interactionRad : 0.2);
+  return rawBtnRad + 1.05;
+}
+
 
 // ==================== RL Commander V3 Browser Engine (CDP Bridge) ====================
 const rlCommander = {
@@ -17820,6 +17968,7 @@ class RlBrowserController {
     this.prevHealMode = 0;
     this.prevLogProb = 0;
     this.prevValue = 0;
+    this.prevPolicyVersion = 0;
     this.currentCmdObj = { cmd: 0, moveDx: 0, moveDy: 0, healMode: 0, targetEntityId: 0 };
     this.lastDecisionAt = 0;
     this.inBunker = false;
@@ -18137,6 +18286,7 @@ class RlBrowserController {
         this.episodeSteps += 1;
         this.transitionQueue.push({
           botId: this.botId,
+          policyVersion: this.prevPolicyVersion,
           obs: this.prevObs,
           validCmdMask: this.prevValidMask,
           cmd: this.prevCmd,
@@ -18160,6 +18310,7 @@ class RlBrowserController {
       this.prevHealMode = out.healMode;
       this.prevLogProb = out.logProb;
       this.prevValue = out.value;
+      this.prevPolicyVersion = this.version | 0;
 
       let tid = 0;
       const v3Cand = state.lastV3Candidates || null;
@@ -18196,6 +18347,7 @@ class RlBrowserController {
       this.episodeReward += sr;
       this.transitionQueue.push({
         botId: this.botId,
+        policyVersion: this.prevPolicyVersion,
         obs: this.prevObs,
         validCmdMask: this.prevValidMask,
         cmd: this.prevCmd,

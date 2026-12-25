@@ -4,7 +4,7 @@
 import readline from "readline";
 import { GAME_CONFIG, PROTOCOL_VERSION } from "./defsData.mjs";
 import { startMockServer } from "./mockServer.mjs";
-import { fetchSiteInfo, findGame, findTeamGame, httpPostJson, IntegratedWebSocket } from "./ws.mjs";
+import { fetchSiteInfo, findGame, findTeamGame, httpGetJson, httpPostJson, IntegratedWebSocket } from "./ws.mjs";
 import { WsBotClient } from "./wsBotClient.mjs";
 import { DEFAULT_RL_POLICY_PATH, RlPolicyModel } from "./ai/rlPolicy.mjs";
 
@@ -69,6 +69,10 @@ Options:
   --rl-disabled           Tắt điều chỉnh RL (dùng trọng số cố định 1.0x)
   --pure-teams            Ghép team thuần qua /team_v2 (autoFill=false) cho Duo/Squad
   --telemetry-api <url>   Gửi telemetry trực tiếp về API Sàn đấu (/api/ai_telemetry)
+  --telemetry-interval <ms> Chu kỳ gửi telemetry ms (mặc định: 400, 0=tắt)
+  --no-telemetry          Tắt gửi telemetry về API Sàn đấu (tiết kiệm CPU/RAM khi train đêm)
+  --lobby-wait            Bật sảnh chờ thông minh khi server đầy phòng (mặc định: BẬT)
+  --no-lobby-wait         Tắt sảnh chờ thông minh (thử vào lại kiểu cũ)
   --ws-impl <mode>        WebSocket transport: integrated | native (mặc định: "integrated")
   --self-test             Chạy kiểm tra offline WebSocket & AI end-to-end
   --verbose               In thêm log chi tiết kết nối / rời trận
@@ -111,6 +115,8 @@ function parseArgs(argv) {
         rlDisabled: false,
         pureTeams: false,
         telemetryApi: "",
+        telemetryInterval: 400,
+        lobbyWait: true,
         wsImpl: "integrated",
         selfTest: false,
         verbose: false,
@@ -163,6 +169,14 @@ function parseArgs(argv) {
             case "--rl-disabled": opts.rlDisabled = true; break;
             case "--pure-teams": opts.pureTeams = true; break;
             case "--telemetry-api": opts.telemetryApi = next() || ""; break;
+            case "--telemetry-interval": {
+                const ms = parseInt(next(), 10);
+                if (!Number.isNaN(ms) && ms >= 0) opts.telemetryInterval = ms;
+                break;
+            }
+            case "--no-telemetry": opts.telemetryInterval = 0; break;
+            case "--lobby-wait": opts.lobbyWait = true; break;
+            case "--no-lobby-wait": opts.lobbyWait = false; break;
             case "--ws-impl": opts.wsImpl = next() || "integrated"; break;
             case "--self-test": opts.selfTest = true; break;
             case "--verbose": opts.verbose = true; break;
@@ -540,6 +554,7 @@ async function main() {
                 autoFill: true,
                 gameModeIdx: opts.mode,
                 turnstileToken: opts.turnstileToken || undefined,
+                botRole: !opts.rlDisabled ? "rl" : "norl",
                 headers,
             });
             if (res.type !== "success") {
@@ -559,6 +574,7 @@ async function main() {
                         version: PROTOCOL_VERSION,
                         gameModeIdx: opts.mode,
                         turnstileToken: opts.turnstileToken || undefined,
+                        botRole: !opts.rlDisabled ? "rl" : "norl",
                         wsImpl: opts.wsImpl,
                         origin: opts.origin || undefined,
                         userAgent: opts.userAgent || undefined,
@@ -641,15 +657,167 @@ async function main() {
         return { requestMatch, stop };
     })();
 
+    const isRoomFullError = (err) => {
+        if (!err) return false;
+        if (err.code === "ROOM_FULL") return true;
+        const m = String(err.message || "");
+        return m.includes('"full"') || m.includes("ROOM_FULL");
+    };
+
+    const lobbyWaitGate = (() => {
+        const waiting = new Set();
+        let probeTimer = null;
+        let probing = false;
+        let releasing = false;
+        let roomFullUntil = 0;
+        let lastWaitLogAt = 0;
+
+        const stop = () => {
+            if (probeTimer) {
+                clearInterval(probeTimer);
+                probeTimer = null;
+            }
+            waiting.clear();
+        };
+
+        const releaseBatch = async () => {
+            if (releasing || shuttingDown || waiting.size === 0) return;
+            releasing = true;
+            try {
+                const batch = Array.from(waiting);
+                waiting.clear();
+                for (let i = 0; i < batch.length && !shuttingDown; i++) {
+                    const idx = batch[i];
+                    const slot = botSlots[idx];
+                    if (!slot || slot.bot) continue;
+                    try {
+                        await spawnSlot(idx);
+                    } catch (err) {
+                        if (isRoomFullError(err)) {
+                            roomFullUntil = Date.now() + 2500;
+                            slot.status = "WAITING_ROOM";
+                            slot.error = "Đang chờ phòng trống...";
+                            waiting.add(idx);
+                            for (let j = i + 1; j < batch.length; j++) {
+                                const rem = botSlots[batch[j]];
+                                if (rem && !rem.bot) {
+                                    rem.status = "WAITING_ROOM";
+                                    rem.error = "Đang chờ phòng trống...";
+                                    waiting.add(batch[j]);
+                                }
+                            }
+                            ensureProbe();
+                            break;
+                        }
+                        slot.status = "REJOINING";
+                        slot.error = err.message;
+                        emitLog("error", `[${slot.name}] Rejoin failed: ${err.message}`);
+                        if (!err.message || err.message.indexOf("ECONNREFUSED") === -1) {
+                            scheduleRejoin(idx, 3000);
+                        }
+                    }
+                    if (i + 1 < batch.length && !shuttingDown) {
+                        await sleep(45);
+                    }
+                }
+            } finally {
+                releasing = false;
+                if (waiting.size === 0 && probeTimer) {
+                    clearInterval(probeTimer);
+                    probeTimer = null;
+                }
+            }
+        };
+
+        const probeOnce = async () => {
+            if (probing || releasing || shuttingDown || waiting.size === 0) return;
+            if (!opts.api || opts.ws) {
+                await releaseBatch();
+                return;
+            }
+            probing = true;
+            try {
+                const base = opts.api.replace(/\/+$/, "");
+                const url = `${base}/api/room_availability?region=${encodeURIComponent(opts.region)}&mode=${encodeURIComponent(opts.mode)}`;
+                const res = await httpGetJson(url, {}, 2000);
+                if (res && res.statusCode === 200 && res.json) {
+                    if (res.json.available) {
+                        roomFullUntil = 0;
+                        probing = false;
+                        await releaseBatch();
+                        return;
+                    }
+                } else if (res && res.statusCode === 404) {
+                    // External server without room_availability endpoint: release cautiously
+                    roomFullUntil = 0;
+                    probing = false;
+                    await releaseBatch();
+                    return;
+                }
+            } catch (_) {
+                // Keep waiting until server responds
+            } finally {
+                probing = false;
+            }
+        };
+
+        const ensureProbe = () => {
+            if (probeTimer || shuttingDown) return;
+            probeTimer = setInterval(() => {
+                void probeOnce();
+            }, 2000);
+            // Keep event loop alive while at least one bot is waiting for a room;
+            // cleared automatically when waiting.size === 0 or on shutdown().
+        };
+
+        const enqueue = (idx) => {
+            const slot = botSlots[idx];
+            if (!slot || shuttingDown) return;
+            if (slot.rejoinTimer) {
+                clearTimeout(slot.rejoinTimer);
+                slot.rejoinTimer = null;
+            }
+            slot.status = "WAITING_ROOM";
+            slot.error = "Đang chờ phòng trống...";
+            waiting.add(idx);
+            const now = Date.now();
+            if (now - lastWaitLogAt > 15000) {
+                lastWaitLogAt = now;
+                emitLog("info", `[LobbyWait] Server đạt giới hạn phòng — ${waiting.size} bot đang chờ ở sảnh (sẽ tự vào khi có phòng trống).`);
+            }
+            ensureProbe();
+        };
+
+        return {
+            enqueue,
+            stop,
+            markRoomFull: () => { roomFullUntil = Date.now() + 2500; },
+            isRoomFullHot: () => Date.now() < roomFullUntil,
+        };
+    })();
+
     const scheduleRejoin = (idx, delayMs = 1500) => {
         if (!opts.autoRejoin || shuttingDown || !(opts.api || opts.ws)) return;
         const slot = botSlots[idx];
         if (!slot || slot.rejoinTimer) return;
+        if (opts.lobbyWait && !opts.ws && lobbyWaitGate.isRoomFullHot()) {
+            lobbyWaitGate.enqueue(idx);
+            return;
+        }
         slot.status = "REJOINING";
         slot.rejoinTimer = setTimeout(() => {
             slot.rejoinTimer = null;
             if (shuttingDown) return;
+            if (opts.lobbyWait && !opts.ws && lobbyWaitGate.isRoomFullHot()) {
+                lobbyWaitGate.enqueue(idx);
+                return;
+            }
             spawnSlot(idx).catch((err) => {
+                if (opts.lobbyWait && !opts.ws && isRoomFullError(err)) {
+                    lobbyWaitGate.markRoomFull();
+                    lobbyWaitGate.enqueue(idx);
+                    return;
+                }
                 slot.status = "REJOINING";
                 slot.error = err.message;
                 emitLog("error", `[${slot.name}] Rejoin failed: ${err.message}`);
@@ -687,10 +855,13 @@ async function main() {
                     autoFill: true,
                     gameModeIdx: opts.mode,
                     turnstileToken: opts.turnstileToken || undefined,
+                    botRole: !opts.rlDisabled ? "rl" : "norl",
                     headers,
                 });
                 if (res.type !== "success") {
-                    throw new Error(`find_game_v2 failed: ${JSON.stringify(res)}`);
+                    const err = new Error(`find_game_v2 failed: ${JSON.stringify(res)}`);
+                    if (res.error === "full") err.code = "ROOM_FULL";
+                    throw err;
                 }
                 wsUrl = res.res.urls[0];
                 joinToken = res.res.joinToken;
@@ -728,7 +899,8 @@ async function main() {
                 }
             },
             onGameOver: (msg) => {
-                const outcome = msg.gameOver ? "VICTORY" : "ELIMINATED";
+                const isVictory = msg.teamRank === 1 || (!!msg.gameOver && msg.winningTeamId !== 0 && msg.winningTeamId === msg.teamId);
+                const outcome = isVictory ? "VICTORY" : "ELIMINATED";
                 const rlSummary = bot.brain && typeof bot.brain.getRlSummary === "function"
                     ? bot.brain.getRlSummary()
                     : { rlVersion: 0, rlReward: 0 };
@@ -739,7 +911,7 @@ async function main() {
                         ts: Date.now(),
                         botIndex: slot.index,
                         name: botName,
-                        won: !!msg.gameOver,
+                        won: isVictory,
                         rank: msg.teamRank,
                         kills: bot.stats.kills,
                         rlVersion: rlSummary.rlVersion,
@@ -804,7 +976,9 @@ async function main() {
                     dead: false,
                     won: false,
                     rank: 0,
-                    state: slot.status === "REJOINING" ? "REJOINING" : (slot.status === "FAILED" ? "ERROR" : "CONNECTING"),
+                    state: slot.status === "WAITING_ROOM"
+                        ? "WAITING_ROOM"
+                        : (slot.status === "REJOINING" ? "REJOINING" : (slot.status === "FAILED" ? "ERROR" : "CONNECTING")),
                     mode: "IDLE",
                     goal: "",
                     hp: null,
@@ -853,7 +1027,7 @@ async function main() {
 
     const telemetryTargetApi = (opts.telemetryApi || (!opts.mock ? opts.api : "") || "").replace(/\/+$/, "");
     let telemetryTimer = null;
-    let telemetryDisabled = !telemetryTargetApi || !/^https?:\/\//i.test(telemetryTargetApi);
+    let telemetryDisabled = opts.telemetryInterval <= 0 || !telemetryTargetApi || !/^https?:\/\//i.test(telemetryTargetApi);
     let telemetryBusy = false;
     if (!telemetryDisabled) {
         const pushTelemetry = () => {
@@ -867,7 +1041,7 @@ async function main() {
                 batch.push({
                     playerId: snap.playerId || 0,
                     name: snap.name,
-                    botType: snap.rlActive ? "RL V3" : "NORL",
+                    botType: snap.rlActive ? "RL V4" : "NORL",
                     policyVersion: snap.rlVersion || 0,
                     mode: snap.mode || "IDLE",
                     goal: snap.goal || "",
@@ -878,7 +1052,7 @@ async function main() {
                     weapon: snap.weapon || "fists",
                     rlReward: snap.rlReward || 0,
                     rlV3: snap.rlV3 || null,
-                    source: "ws-rl",
+                    source: "ws-rl3",
                 });
             }
             if (batch.length === 0) return;
@@ -896,7 +1070,7 @@ async function main() {
                     telemetryBusy = false;
                 });
         };
-        telemetryTimer = setInterval(pushTelemetry, 400);
+        telemetryTimer = setInterval(pushTelemetry, Math.max(250, opts.telemetryInterval));
         if (typeof telemetryTimer.unref === "function") telemetryTimer.unref();
     }
 
@@ -904,6 +1078,7 @@ async function main() {
         if (shuttingDown) return;
         shuttingDown = true;
         pureTeamQueue.stop();
+        lobbyWaitGate.stop();
         if (statsTimer) clearInterval(statsTimer);
         if (telemetryTimer) clearInterval(telemetryTimer);
         for (let i = 0; i < botSlots.length; i++) {
@@ -928,12 +1103,27 @@ async function main() {
 
     process.on("SIGINT", shutdown);
     process.on("SIGTERM", shutdown);
+    process.on("uncaughtException", (err) => {
+        emitLog("error", `[Worker] Uncaught exception (recovered): ${(err && err.stack) || err}`);
+    });
+    process.on("unhandledRejection", (reason) => {
+        emitLog("error", `[Worker] Unhandled rejection (recovered): ${(reason && reason.stack) || reason}`);
+    });
 
     const spawnSingleWithHandling = async (i) => {
+        if (opts.lobbyWait && !opts.ws && lobbyWaitGate.isRoomFullHot()) {
+            lobbyWaitGate.enqueue(i);
+            return null;
+        }
         try {
             await spawnSlot(i);
             return null;
         } catch (err) {
+            if (opts.lobbyWait && !opts.ws && isRoomFullError(err)) {
+                lobbyWaitGate.markRoomFull();
+                lobbyWaitGate.enqueue(i);
+                return null;
+            }
             botSlots[i].status = "FAILED";
             botSlots[i].error = err.message;
             emitLog("error", `Failed spawning bot #${i + 1}: ${err.message}`);

@@ -345,6 +345,96 @@ function segmentIntersectsCollider(a, b, c, pad = 0) {
 }
 
 
+// ==================== survev_bot_core/physicsContract.js ====================
+// ==================== 1:1 Server Physics Contract (Single Source of Truth) ====================
+// Exact mirrors of tailored-survev-sourcecode/server/src/game/weaponManager.ts (getMeleeCollider)
+// and server/src/game/objects/player.ts (getInteractableObstacles).
+// Zero external dependencies; works both as ESM imports and embedded inside extensionBrainFactory.mjs.
+function pcSameLayer(a, b) {
+  const la = typeof a === 'number' ? a : 0;
+  const lb = typeof b === 'number' ? b : 0;
+  return la === lb || (la & 2) !== 0 || (lb & 2) !== 0;
+}
+function pcIsBuildingOnPlayerLayer(b, playerLayer) {
+  return !!(b && !b.dead && pcSameLayer(b.layer || 0, playerLayer));
+}
+function pcGetMeleeCollider(playerPos, aimAngle, meleeOffsetX, meleeOffsetY, meleeRad, playerScale = 1.0) {
+  const ox = (typeof meleeOffsetX === 'number' ? meleeOffsetX : 1.35) + (playerScale - 1.0);
+  const oy = typeof meleeOffsetY === 'number' ? meleeOffsetY : 0;
+  const cos = Math.cos(aimAngle);
+  const sin = Math.sin(aimAngle);
+  const cx = playerPos.x + ox * cos - oy * sin;
+  const cy = playerPos.y + ox * sin + oy * cos;
+  return {
+    pos: { x: cx, y: cy },
+    rad: (typeof meleeRad === 'number' && meleeRad > 0) ? meleeRad : 0.9,
+  };
+}
+function pcCircleIntersectsObs(cx, cy, rad, obs) {
+  if (!obs) return false;
+  const col = obs.collider;
+  if (col && col.type === 1 && col.min && col.max) {
+    const qx = cx < col.min.x ? col.min.x : (cx > col.max.x ? col.max.x : cx);
+    const qy = cy < col.min.y ? col.min.y : (cy > col.max.y ? col.max.y : cy);
+    return Math.hypot(cx - qx, cy - qy) <= rad;
+  }
+  if (col && col.type === 0 && col.pos && typeof col.rad === 'number') {
+    return Math.hypot(cx - col.pos.x, cy - col.pos.y) <= rad + col.rad;
+  }
+  if (obs.pos && typeof obs.rad === 'number' && obs.rad > 0) {
+    return Math.hypot(cx - obs.pos.x, cy - obs.pos.y) <= rad + obs.rad;
+  }
+  return false;
+}
+function pcCanServerMeleeHitObstacle(playerPos, aimAngle, meleeSense, obs, margin = 0.08, playerScale = 1.0) {
+  if (!playerPos || !obs) return false;
+  const offX = (meleeSense && typeof meleeSense.offsetX === 'number')
+    ? meleeSense.offsetX
+    : ((meleeSense && typeof meleeSense.offsetDist === 'number') ? meleeSense.offsetDist : 1.35);
+  const offY = (meleeSense && typeof meleeSense.offsetY === 'number') ? meleeSense.offsetY : 0;
+  const mRad = (meleeSense && typeof meleeSense.radius === 'number' && meleeSense.radius > 0) ? meleeSense.radius : 0.9;
+  const meleeCol = pcGetMeleeCollider(playerPos, aimAngle, offX, offY, mRad, playerScale);
+  return pcCircleIntersectsObs(meleeCol.pos.x, meleeCol.pos.y, Math.max(0.15, meleeCol.rad - margin), obs);
+}
+function pcComputeContainerStopDist(meleeSense) {
+  const offD = (meleeSense && typeof meleeSense.offsetDist === 'number') ? meleeSense.offsetDist : 1.35;
+  const mRad = (meleeSense && typeof meleeSense.radius === 'number' && meleeSense.radius > 0) ? meleeSense.radius : 0.9;
+  return Math.max(1.15, offD + mRad - 0.55);
+}
+function pcCanServerInteractObstacle(playerPos, obs, playerRad = 1.0, margin = 0.05) {
+  if (!playerPos || !obs || obs.dead) return false;
+  if (obs.isButton && obs.button && obs.button.isVat) {
+    if (!obs.pos) return false;
+    const iRad = typeof obs.interactionRad === 'number'
+      ? obs.interactionRad
+      : (typeof obs.button.interactionRad === 'number' ? obs.button.interactionRad : 0.2);
+    const scale = typeof obs.scale === 'number' ? obs.scale : 1.0;
+    return Math.hypot(playerPos.x - obs.pos.x, playerPos.y - obs.pos.y) + playerRad < iRad * scale - margin;
+  }
+  const iRad = (typeof obs.interactionRad === 'number' && obs.interactionRad > 0)
+    ? obs.interactionRad
+    : ((obs.button && typeof obs.button.interactionRad === 'number' && obs.button.interactionRad > 0)
+        ? obs.button.interactionRad
+        : 0);
+  if (iRad > 0) {
+    return pcCircleIntersectsObs(playerPos.x, playerPos.y, Math.max(0.05, iRad + playerRad - margin), obs);
+  }
+  return false;
+}
+function pcComputeButtonStopDist(obs) {
+  const rawBtnRad = (obs && obs.button && typeof obs.button.interactionRad === 'number')
+    ? obs.button.interactionRad
+    : ((obs && typeof obs.interactionRad === 'number' && obs.interactionRad > 0) ? obs.interactionRad : 0.2);
+  return Math.max(0.75, rawBtnRad + 0.72);
+}
+function pcComputeButtonPressReach(obs) {
+  const rawBtnRad = (obs && obs.button && typeof obs.button.interactionRad === 'number')
+    ? obs.button.interactionRad
+    : ((obs && typeof obs.interactionRad === 'number' && obs.interactionRad > 0) ? obs.interactionRad : 0.2);
+  return rawBtnRad + 1.05;
+}
+
+
 // ==================== src/config/config.js ====================
 /**
  * Configuration Manager & Persistence Engine (Suroi-Parity Architecture for Survev)
@@ -12030,7 +12120,7 @@ function usClassifyContainer(obs) {
     return { kind: 'none', baseScore: 0, d0: US_CATEGORY_D0.CAT_10_LOW, isAirdrop: false };
   }
   if (usIsPotatoObstacle(obs)) {
-    return { kind: 'none', baseScore: 0, d0: US_CATEGORY_D0.CAT_10_LOW, isAirdrop: false };
+    return { kind: 'potato', baseScore: 76, d0: US_CATEGORY_D0.CAT_10_HIGH, isAirdrop: false };
   }
   const id = String(obs.type);
   // Strict exclusion of explosive barrels/ovens/stoves/panels and hard-plated obstacles
@@ -13861,8 +13951,11 @@ function tpBuildMovementOrder(matrix, ctx) {
 
 // ==================== src/ai/navigator.js ====================
 /**
- * Level 4 — Survev A* Grid Pathfinder + String-Pull Smoothing + Forward-Corridor Breach
- * + Kickback-Proof Waypoint Consumption + Additive Evade +Y UP WASD Output
+ * Unified 2-Layer Multi-Floor Navigator (Recast/Detour + ROS2 Nav2 + Valve Source Architecture)
+ * - Unified 2.5D A* graph over (gx, gy, floor in {0, 1}) with Bidirectional Stair Off-Mesh Portal Edges.
+ * - Detour-style OFFMESH_TRAVERSING state machine for monotonic, zero-jitter stair crossing.
+ * - ROS2 Nav2 Dual-Zone Costmap (Lethal body radius vs Soft wall-repulsion inflation halo).
+ * - Valve Source Door Semantics (auto-open closed unlocked doors; never flap open doors closed).
  * Calibrated for Survev (R_player = 1.0u, moveSpeed = 12 u/s, +Y UP).
  */
 
@@ -13873,29 +13966,36 @@ function tpBuildMovementOrder(matrix, ctx) {
 
 
 const NAV_CELL = 1.0;
-const NAV_GRID_HALF = 48; // 97x97 grid = 97u x 97u window (1.0u precision for R_player=1.0)
+const NAV_GRID_HALF = 48; // 97x97 per floor (97u x 97u window around bot)
 const NAV_GRID_DIM = NAV_GRID_HALF * 2 + 1;
-const NAV_GRID_SIZE = NAV_GRID_DIM * NAV_GRID_DIM;
-const NAV_PLAYER_PAD = 1.15; // Full body R=1.0 + diagonal WASD margin to avoid wall jambs
-const NAV_REPLAN_MS = 1400;  // Suroi sticky hysteresis against left/right path flipping
+const NAV_LAYER_SIZE = NAV_GRID_DIM * NAV_GRID_DIM; // 9,409
+const NAV_TOTAL_NODES = NAV_LAYER_SIZE * 2;         // 18,818 (floor 0 + floor 1)
+
+// ROS2 Nav2 Dual-Zone Costmap constants (Survev player physical radius = 1.0u)
+const NAV_LETHAL_PAD = 0.92;   // Tight lethal radius: never seals 3.6u-4.0u bunker stairs/corridors
+const NAV_OPEN_DOOR_PAD = 0.84;
+const NAV_REPLAN_MS = 1200;
 const NAV_REPLAN_MOVING_MS = 320;
 
-// Reusable typed arrays (zero per-frame GC allocation)
-const navCellCost = new Uint8Array(NAV_GRID_SIZE); // 0=free, 1=closedDoor, 2=breakable, 3=openDoorLeaf, 4=openDoorCenter, 255=hard wall
-const navWallHalo = new Uint8Array(NAV_GRID_SIZE); // 1 if cardinally adjacent to a 255 hard wall
-const navClosed = new Uint8Array(NAV_GRID_SIZE);
-const navGScore = new Float32Array(NAV_GRID_SIZE);
-const navFScore = new Float32Array(NAV_GRID_SIZE);
-const navCameFrom = new Int32Array(NAV_GRID_SIZE);
-const navVisitedStamp = new Int32Array(NAV_GRID_SIZE);
+// Reusable typed arrays for 2-layer A* (zero per-frame GC allocation)
+// Cell codes: 0=free, 1=closedUnlockedDoor, 2=breakable, 3=openDoorLeaf, 4=openDoorwayCenter, 255=hardLethalWall
+const navCellCost = new Uint8Array(NAV_TOTAL_NODES);
+const navSoftHalo = new Uint8Array(NAV_TOTAL_NODES); // 0=open, 1=ring2 (soft), 2=ring1 (adjacent to lethal)
+const navClosed = new Uint8Array(NAV_TOTAL_NODES);
+const navGScore = new Float32Array(NAV_TOTAL_NODES);
+const navFScore = new Float32Array(NAV_TOTAL_NODES);
+const navCameFrom = new Int32Array(NAV_TOTAL_NODES);
+const navVisitedStamp = new Int32Array(NAV_TOTAL_NODES);
 let navCurrentStamp = 1;
 
-const navHeapIdx = new Int32Array(NAV_GRID_SIZE);
-const navHeapF = new Float32Array(NAV_GRID_SIZE);
+const navHeapIdx = new Int32Array(NAV_TOTAL_NODES);
+const navHeapF = new Float32Array(NAV_TOTAL_NODES);
 
 let navCachedPlan = null;
 let navLastDoorOpenAt = 0;
-let navLastOpenDoorCloseAt = 0;
+
+// Detour-style Off-Mesh Link Traversal state (single owner while crossing a staircase)
+let navActiveLink = null; // { id, link, fromFloor, toFloor, startedAt, lastCheckAt, lastCheckPos }
 
 let navStuckHistory = [];
 let navStuckCount = 0;
@@ -13909,7 +14009,7 @@ let navActiveBreachUntil = 0;
 function navResetState() {
   navCachedPlan = null;
   navLastDoorOpenAt = 0;
-  navLastOpenDoorCloseAt = 0;
+  navActiveLink = null;
   navStuckHistory = [];
   navStuckCount = 0;
   navSlideUntil = 0;
@@ -13920,6 +14020,7 @@ function navResetState() {
   navActiveBreachUntil = 0;
   state.allAutoMoveAngle = null;
   state.allAutoPathPoints = [];
+  state.navNextWp = null;
   releaseBotMoveKeys();
 }
 function navHasManualMovement() {
@@ -13939,44 +14040,35 @@ function navClampInsideLiveGas(goalPos, gas) {
     y: gas.center.y + dy * s
   };
 }
-function navTryAutoOpenDoor(localPos, moveAngle, playerLayer, now) {
-  const pools = getCachedMapPools(now);
-  for (let i = 0; i < pools.obstacles.length; i++) {
-    const obs = pools.obstacles[i];
-    if (!obs || !obs.active || obs.dead || !obs.isDoor || !obs.door) continue;
-    if (obs.door.locked) continue;
-    if (!isSameLayer(obs.layer || 0, playerLayer)) continue;
-    const surf = getClosestPointOnObstacle(obs, localPos);
-    if (!surf) continue;
 
-    if (!obs.door.open) {
-      if (!canPlayerOpenDoorFrom(obs, localPos) || obs.door.autoOpen) continue;
-      if (surf.dist <= 3.2 && now - navLastDoorOpenAt >= 240) {
-        if (typeof moveAngle === 'number' && surf.dist > 1.8) {
-          const dAng = Math.abs(normalizeAngle(Math.atan2(surf.y - localPos.y, surf.x - localPos.x) - moveAngle));
-          if (dAng > 1.4) continue;
-        }
-        tapKey(SURVEV_KEY.F, 45);
-        navLastDoorOpenAt = now;
-        return;
-      }
-    } else if (obs.door.canUse !== false && !obs.door.autoOpen && now - navLastOpenDoorCloseAt >= 850) {
-      // Suroi parity: if an OPEN door leaf is blocking our forward path or wedging our body when stuck, CLOSE it!
-      if (surf.dist > 2.8) continue;
-      const touchingWhileStuck = navStuckCount > 0 && surf.dist <= 2.4;
-      if (!touchingWhileStuck) {
-        if (typeof moveAngle !== 'number') continue;
-        const doorAng = Math.atan2(surf.y - localPos.y, surf.x - localPos.x);
-        if (Math.abs(normalizeAngle(doorAng - moveAngle)) > 1.35) continue;
-      }
-      tapKey(SURVEV_KEY.F, 45);
-      navLastOpenDoorCloseAt = now;
-      return;
+/**
+ * Valve Source Door Semantics:
+ * - Auto-open closed unlocked doors along the path.
+ * - NEVER randomly toggle already-open doors closed (open door leaves are steered around via costmap).
+ */
+function navTryAutoOpenDoor(localPos, moveAngle, playerLayer, now) {
+  if (now - navLastDoorOpenAt < 240) return;
+  const pools = getCachedMapPools(now);
+  const obstacles = pools.obstacles || [];
+  for (let i = 0; i < obstacles.length; i++) {
+    const obs = obstacles[i];
+    if (!obs || !obs.active || obs.dead || !obs.isDoor || !obs.door) continue;
+    if (obs.door.locked || obs.door.open || obs.door.autoOpen) continue;
+    if (!isSameLayer(obs.layer || 0, playerLayer)) continue;
+    if (!canPlayerOpenDoorFrom(obs, localPos)) continue;
+    const surf = getClosestPointOnObstacle(obs, localPos);
+    if (!surf || surf.dist > 3.2) continue;
+    if (typeof moveAngle === 'number' && surf.dist > 1.8) {
+      const dAng = Math.abs(normalizeAngle(Math.atan2(surf.y - localPos.y, surf.x - localPos.x) - moveAngle));
+      if (dAng > 1.45) continue;
     }
+    tapKey(SURVEV_KEY.F, 45);
+    navLastDoorOpenAt = now;
+    return;
   }
 }
 
-function navWalkSegmentHitsRedWall(a, b, obstacles, playerLayer, ignoreObs, pad = 0.85) {
+function navWalkSegmentHitsRedWall(a, b, obstacles, floorLayer, ignoreObs, pad = 0.85) {
   const minX = Math.min(a.x, b.x) - 5;
   const maxX = Math.max(a.x, b.x) + 5;
   const minY = Math.min(a.y, b.y) - 5;
@@ -13984,8 +14076,10 @@ function navWalkSegmentHitsRedWall(a, b, obstacles, playerLayer, ignoreObs, pad 
 
   for (let i = 0; i < obstacles.length; i++) {
     const obs = obstacles[i];
-    if (obs === ignoreObs || !isSolidWalkObstacle(obs, playerLayer)) continue;
-    if (obs.isDoor && obs.door && canPlayerOpenDoorFrom(obs, a)) continue;
+    if (obs === ignoreObs || !isSolidWalkObstacle(obs, floorLayer)) continue;
+    if (obs.isDoor && obs.door && !obs.door.open && canPlayerOpenDoorFrom(obs, a) && !isDoorBlockedByRedWall(obs, obstacles, floorLayer)) {
+      continue;
+    }
     const p = obs.pos;
     if (p && (p.x < minX || p.x > maxX || p.y < minY || p.y > maxY)) continue;
     if (segmentIntersectsCollider(a, b, obs.collider, pad)) {
@@ -13995,10 +14089,6 @@ function navWalkSegmentHitsRedWall(a, b, obstacles, playerLayer, ignoreObs, pad 
   return null;
 }
 
-/**
- * Verifies whether a yellow breakable obstacle physically intersects the bot's active walking corridor
- * (prevents falsely punching crates beside the bot when walking past them!).
- */
 function navDoesObstacleBlockPath(obs, localPos, wps, effectiveGoal, maxLookahead = 4.2, pad = 1.05) {
   if (!obs || !obs.active || obs.dead || !obs.collider || !localPos) return false;
   const pts = (Array.isArray(wps) && wps.length > 0) ? wps : (effectiveGoal ? [effectiveGoal] : []);
@@ -14024,7 +14114,8 @@ function navDoesObstacleBlockPath(obs, localPos, wps, effectiveGoal, maxLookahea
   return false;
 }
 
-function navCellHasLOS(x0, y0, x1, y1) {
+function navCellHasLOS(floor, x0, y0, x1, y1) {
+  const base = floor * NAV_LAYER_SIZE;
   let dx = Math.abs(x1 - x0);
   let dy = Math.abs(y1 - y0);
   const sx = x0 < x1 ? 1 : -1;
@@ -14032,27 +14123,25 @@ function navCellHasLOS(x0, y0, x1, y1) {
   let err = dx - dy;
   let x = x0;
   let y = y0;
-
   while (true) {
     if (x < 0 || x >= NAV_GRID_DIM || y < 0 || y >= NAV_GRID_DIM) return false;
-    const idx = y * NAV_GRID_DIM + x;
+    const idx = base + y * NAV_GRID_DIM + x;
     const c = navCellCost[idx];
-    // Never shortcut across walls, doorways (keep explicit doorway-center waypoints!), or wall-hugging halo cells
-    if (c === 255 || c === 2 || c === 3 || c === 1 || c === 4 || navWallHalo[idx] === 1) return false;
+    if (c === 255 || c === 2 || c === 3 || c === 1 || c === 4 || navSoftHalo[idx] >= 2) return false;
     if (x === x1 && y === y1) break;
     const e2 = 2 * err;
     const stepX = e2 > -dy;
     const stepY = e2 < dx;
     if (stepX && stepY) {
       if (x + sx >= 0 && x + sx < NAV_GRID_DIM) {
-        const cxIdx = y * NAV_GRID_DIM + (x + sx);
+        const cxIdx = base + y * NAV_GRID_DIM + (x + sx);
         const cx = navCellCost[cxIdx];
-        if (cx === 255 || cx === 2 || cx === 3 || cx === 1 || cx === 4 || navWallHalo[cxIdx] === 1) return false;
+        if (cx === 255 || cx === 2 || cx === 3 || cx === 1 || cx === 4 || navSoftHalo[cxIdx] >= 2) return false;
       }
       if (y + sy >= 0 && y + sy < NAV_GRID_DIM) {
-        const cyIdx = (y + sy) * NAV_GRID_DIM + x;
+        const cyIdx = base + (y + sy) * NAV_GRID_DIM + x;
         const cy = navCellCost[cyIdx];
-        if (cy === 255 || cy === 2 || cy === 3 || cy === 1 || cy === 4 || navWallHalo[cyIdx] === 1) return false;
+        if (cy === 255 || cy === 2 || cy === 3 || cy === 1 || cy === 4 || navSoftHalo[cyIdx] >= 2) return false;
       }
     }
     if (stepX) { err -= dy; x += sx; }
@@ -14061,148 +14150,14 @@ function navCellHasLOS(x0, y0, x1, y1) {
   return true;
 }
 
-function navStairSegmentBlocked(a, b, obstacles, playerLayer, pad = 0.45) {
-  if (!a || !b || !Array.isArray(obstacles)) return false;
-  const minX = Math.min(a.x, b.x) - 8;
-  const maxX = Math.max(a.x, b.x) + 8;
-  const minY = Math.min(a.y, b.y) - 8;
-  const maxY = Math.max(a.y, b.y) + 8;
-  for (let i = 0; i < obstacles.length; i++) {
-    const obs = obstacles[i];
-    if (!isSolidWalkObstacle(obs, playerLayer)) continue;
-    if (obs.isDoor && obs.door && canPlayerOpenDoorFrom(obs, a) && !isDoorBlockedByRedWall(obs, obstacles, playerLayer)) continue;
-    if (obs.pos && (obs.pos.x < minX || obs.pos.x > maxX || obs.pos.y < minY || obs.pos.y > maxY)) continue;
-    if (segmentIntersectsCollider(a, b, obs.collider, pad)) return true;
-  }
-  return false;
-}
-
-/**
- * Two-phase Survev stair router (ground 0 <-> stairs 2/3 <-> underground bunker 1).
- * Phase A uses full A* to enter the exact walkable stair mouth (`upAabb`/`downAabb` center, never poking outside shack walls).
- * Phase B traverses straight down/up ONLY once physically on/inside the stair with zero wall obstruction.
- */
-function navResolveStairWaypoint(localPos, goalPos, goalLayer, playerLayer, obstacles, sense, ignoreGas = false) {
-  if (typeof goalLayer !== 'number' || typeof playerLayer !== 'number') return null;
-  const onStairLayer = (playerLayer & 2) !== 0;
-  const curFloor = playerLayer & 1;
-  const dstFloor = goalLayer & 1;
-  if (curFloor === dstFloor && !onStairLayer) return null;
-
-  const stairs = getAllStairs();
-  if (!Array.isArray(stairs) || stairs.length === 0) return null;
-
-  const goingDown = dstFloor === 1;
-  let bestStair = null;
-  let bestScore = Infinity;
-
-  for (let i = 0; i < stairs.length; i++) {
-    const stair = stairs[i];
-    if (!stair || stair.lootOnly || !stair.center || !stair.collision || !stair.downDir) continue;
-    const b = (stair.collision.min && stair.collision.max) ? stair.collision : getColliderBounds(stair.collision);
-    if (!b || !b.min || !b.max) continue;
-
-    const dl = Math.hypot(stair.downDir.x, stair.downDir.y) || 1;
-    const ux = stair.downDir.x / dl;
-    const uy = stair.downDir.y / dl;
-    const halfW = (b.max.x - b.min.x) * 0.5;
-    const halfH = (b.max.y - b.min.y) * 0.5;
-    const halfAlong = Math.abs(ux) * halfW + Math.abs(uy) * halfH;
-
-    // Exact walkable stair halves: entryBox on origin floor, flipBox strictly inside stair before opposite back-wall
-    const entryBox = goingDown ? stair.upAabb : stair.downAabb;
-    const flipBox = goingDown ? stair.downAabb : stair.upAabb;
-    const entryPt = (entryBox && entryBox.min && entryBox.max)
-      ? { x: (entryBox.min.x + entryBox.max.x) * 0.5, y: (entryBox.min.y + entryBox.max.y) * 0.5 }
-      : (goingDown
-          ? { x: stair.center.x - ux * (halfAlong * 0.52), y: stair.center.y - uy * (halfAlong * 0.52) }
-          : { x: stair.center.x + ux * (halfAlong * 0.52), y: stair.center.y + uy * (halfAlong * 0.52) });
-    const flipPt = (flipBox && flipBox.min && flipBox.max)
-      ? { x: (flipBox.min.x + flipBox.max.x) * 0.5, y: (flipBox.min.y + flipBox.max.y) * 0.5 }
-      : (goingDown
-          ? { x: stair.center.x + ux * (halfAlong * 0.52), y: stair.center.y + uy * (halfAlong * 0.52) }
-          : { x: stair.center.x - ux * (halfAlong * 0.52), y: stair.center.y - uy * (halfAlong * 0.52) });
-
-    const exitPt = goingDown
-      ? { x: stair.center.x + ux * (halfAlong + 1.5), y: stair.center.y + uy * (halfAlong + 1.5) }
-      : { x: stair.center.x - ux * (halfAlong + 1.5), y: stair.center.y - uy * (halfAlong + 1.5) };
-
-    if (!ignoreGas && sense?.gas && !wmIsPointSafeFromGas(entryPt, sense.gas, 4.0)) continue;
-
-    const dPlayer = Math.hypot(entryPt.x - localPos.x, entryPt.y - localPos.y);
-    const dGoal = Math.hypot(goalPos.x - exitPt.x, goalPos.y - exitPt.y);
-    const wallTiePen = (dPlayer < 16 && navStairSegmentBlocked(localPos, entryPt, obstacles, playerLayer, 0.4)) ? 8 : 0;
-    const sc = dPlayer + dGoal * 0.65 + wallTiePen;
-    if (sc < bestScore) {
-      bestScore = sc;
-      bestStair = { b, center: stair.center, entryPt, flipPt, exitPt, ux, uy, halfW, halfH, halfAlong };
-    }
-  }
-
-  if (!bestStair) return null;
-
-  const r = bestStair.b;
-  const insideStair = (
-    localPos.x >= r.min.x - 0.15 && localPos.x <= r.max.x + 0.15 &&
-    localPos.y >= r.min.y - 0.15 && localPos.y <= r.max.y + 0.15
-  );
-
-  // Stage 3: Already on stair AND flipped to destination half (layer 3 going down / layer 2 going up) -> exit cleanly!
-  if (onStairLayer && curFloor === dstFloor) {
-    const blocked = navStairSegmentBlocked(localPos, bestStair.exitPt, obstacles, playerLayer, 0.42);
-    return {
-      point: bestStair.exitPt,
-      directTraverse: !blocked,
-      waypoints: [bestStair.exitPt]
-    };
-  }
-
-  // Stage 2: Inside stair on origin half (layer 0/2 going down, 1/3 going up) -> walk to flipPt (strictly before back wall!)
-  if (onStairLayer || insideStair) {
-    const blocked = navStairSegmentBlocked(localPos, bestStair.flipPt, obstacles, playerLayer, 0.40);
-    return {
-      point: bestStair.flipPt,
-      directTraverse: !blocked,
-      waypoints: [bestStair.flipPt, bestStair.exitPt]
-    };
-  }
-
-  // Stage 1b: Already lined up right in front of the open stair mouth with clear LOS -> walk straight into entryPt!
-  const inUx = goingDown ? bestStair.ux : -bestStair.ux;
-  const inUy = goingDown ? bestStair.uy : -bestStair.uy;
-  const rx = localPos.x - bestStair.entryPt.x;
-  const ry = localPos.y - bestStair.entryPt.y;
-  const frontDist = -(rx * inUx + ry * inUy);
-  const lateralDist = Math.abs(rx * (-inUy) + ry * inUx);
-  const halfLateral = Math.abs(-inUy) * bestStair.halfW + Math.abs(inUx) * bestStair.halfH;
-  if (
-    frontDist > 0 &&
-    frontDist <= bestStair.halfAlong + 2.4 &&
-    lateralDist <= Math.max(0.45, halfLateral - 0.45) &&
-    !navStairSegmentBlocked(localPos, bestStair.entryPt, obstacles, playerLayer, 0.42)
-  ) {
-    return {
-      point: bestStair.entryPt,
-      directTraverse: true,
-      waypoints: [bestStair.entryPt, bestStair.flipPt, bestStair.exitPt]
-    };
-  }
-
-  // Stage 1a: Full A* approach to entryPt (with carved stair centerline in navComputeGridAStar)
-  return {
-    point: bestStair.entryPt,
-    directTraverse: false,
-    waypoints: [bestStair.entryPt, bestStair.flipPt, bestStair.exitPt]
-  };
-}
-
-function navMarkWorldBox(minX, maxX, minY, maxY, ox, oy, code, forceOverwrite = false) {
+function navMarkWorldBox(floor, minX, maxX, minY, maxY, ox, oy, code, forceOverwrite = false) {
+  const base = floor * NAV_LAYER_SIZE;
   const gx0 = clamp(Math.floor((minX - ox) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
   const gx1 = clamp(Math.ceil((maxX - ox) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
   const gy0 = clamp(Math.floor((minY - oy) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
   const gy1 = clamp(Math.ceil((maxY - oy) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
   for (let gy = gy0; gy <= gy1; gy++) {
-    const row = gy * NAV_GRID_DIM;
+    const row = base + gy * NAV_GRID_DIM;
     for (let gx = gx0; gx <= gx1; gx++) {
       const idx = row + gx;
       if (forceOverwrite || code > navCellCost[idx]) {
@@ -14211,63 +14166,105 @@ function navMarkWorldBox(minX, maxX, minY, maxY, ox, oy, code, forceOverwrite = 
     }
   }
 }
-
-function navComputeGridAStar(localPos, goalPos, ignoreGoalObs, obstacles, hazards, sense, playerLayer, ignoreGas, extraPad = 0, isClampedLongGoal = false) {
-  const ox = Math.floor(localPos.x / NAV_CELL) * NAV_CELL;
-  const oy = Math.floor(localPos.y / NAV_CELL) * NAV_CELL;
-  const pad = NAV_PLAYER_PAD + extraPad;
-
-  const worldToGrid = (wx, wy) => ({
-    gx: clamp(Math.round((wx - ox) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1),
-    gy: clamp(Math.round((wy - oy) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1)
-  });
-  const gridToWorld = (gx, gy) => ({
-    x: ox + (gx - NAV_GRID_HALF) * NAV_CELL,
-    y: oy + (gy - NAV_GRID_HALF) * NAV_CELL
-  });
-
-  const start = worldToGrid(localPos.x, localPos.y);
-  const target = worldToGrid(goalPos.x, goalPos.y);
-  const startIdx = start.gy * NAV_GRID_DIM + start.gx;
-  const goalIdx = target.gy * NAV_GRID_DIM + target.gx;
-  if (startIdx === goalIdx) {
-    return { waypoints: [{ x: goalPos.x, y: goalPos.y }], breachObstacle: null, unreachable: false, goalWasSnapped: false };
+function navHasNearbyWalkableStair(localPos, maxDist = 34.0) {
+  if (!localPos) return false;
+  const stairs = getAllStairs();
+  if (!Array.isArray(stairs) || stairs.length === 0) return false;
+  for (let i = 0; i < stairs.length; i++) {
+    const st = stairs[i];
+    if (!st || st.lootOnly || !st.center) continue;
+    if (Math.hypot(st.center.x - localPos.x, st.center.y - localPos.y) <= maxDist) {
+      return true;
+    }
   }
+  return false;
+}
 
-  navCellCost.fill(0);
-  navWallHalo.fill(0);
-  navClosed.fill(0);
-  const obsAtCell = new Map();
+/**
+ * Extracts normalized geometry for every active walkable staircase (Off-Mesh Link).
+ * Each link connects floor 0 (`mouth0`, surface entrance) <-> floor 1 (`mouth1`, bunker entrance)
+ * strictly along the staircase centerline.
+ */
+function navBuildStairLinks(minWX, maxWX, minWY, maxWY) {
+  const stairs = getAllStairs();
+  const links = [];
+  if (!Array.isArray(stairs) || stairs.length === 0) return links;
+
+  for (let i = 0; i < stairs.length; i++) {
+    const st = stairs[i];
+    if (!st || st.lootOnly || !st.collision || !st.downDir || !st.center) continue;
+    const b = (st.collision.min && st.collision.max) ? st.collision : getColliderBounds(st.collision);
+    if (!b || !b.min || !b.max) continue;
+    if (b.max.x < minWX - 2 || b.min.x > maxWX + 2 || b.max.y < minWY - 2 || b.min.y > maxWY + 2) continue;
+
+    const dl = Math.hypot(st.downDir.x, st.downDir.y) || 1;
+    const ux = st.downDir.x / dl; // unit vector pointing from floor 0 -> floor 1
+    const uy = st.downDir.y / dl;
+    const cx = (b.min.x + b.max.x) * 0.5;
+    const cy = (b.min.y + b.max.y) * 0.5;
+    const halfW = (b.max.x - b.min.x) * 0.5;
+    const halfH = (b.max.y - b.min.y) * 0.5;
+    const halfAlong = Math.abs(ux) * halfW + Math.abs(uy) * halfH;
+    const halfLateral = Math.abs(-uy) * halfW + Math.abs(ux) * halfH;
+
+    // Portal endpoints sit cleanly in open space 1.25u outside each stair mouth along the centerline
+    const mouthOffset = halfAlong + 1.25;
+    const mouth0 = { x: cx - ux * mouthOffset, y: cy - uy * mouthOffset }; // surface (floor 0)
+    const mouth1 = { x: cx + ux * mouthOffset, y: cy + uy * mouthOffset }; // bunker (floor 1)
+    const id = `st_${Math.round(cx * 2)}_${Math.round(cy * 2)}`;
+
+    links.push({
+      id,
+      b,
+      center: { x: cx, y: cy },
+      ux,
+      uy,
+      halfW,
+      halfH,
+      halfAlong,
+      halfLateral,
+      mouth0,
+      mouth1,
+      traverseCost: halfAlong * 2 + 2.5,
+      node0: -1,
+      node1: -1,
+    });
+  }
+  return links;
+}
+
+/**
+ * Rasterizes one floor (0 or 1) into navCellCost & navSoftHalo (ROS2 Dual-Zone Costmap).
+ */
+function navRasterizeFloor(floor, obstacles, ignoreGoalObs, localPos, ox, oy, minWX, maxWX, minWY, maxWY, obsAtCell) {
+  const base = floor * NAV_LAYER_SIZE;
+  navCellCost.fill(0, base, base + NAV_LAYER_SIZE);
+  navSoftHalo.fill(0, base, base + NAV_LAYER_SIZE);
+
   const unlockedClosedDoors = [];
   const unlockedOpenDoors = [];
-  const hardRedWalls = [];
-
-  const minWX = ox - NAV_GRID_HALF * NAV_CELL - 3;
-  const maxWX = ox + NAV_GRID_HALF * NAV_CELL + 3;
-  const minWY = oy - NAV_GRID_HALF * NAV_CELL - 3;
-  const maxWY = oy + NAV_GRID_HALF * NAV_CELL + 3;
 
   for (let i = 0; i < obstacles.length; i++) {
     const obs = obstacles[i];
-    if (obs === ignoreGoalObs || !isSolidWalkObstacle(obs, playerLayer)) continue;
+    if (obs === ignoreGoalObs || !isSolidWalkObstacle(obs, floor)) continue;
     const b = getColliderBounds(obs.collider);
     if (!b) continue;
     if (b.maxX < minWX || b.minX > maxWX || b.maxY < minWY || b.minY > maxWY) continue;
 
-    if (obs.isDoor && obs.door && canPlayerOpenDoorFrom(obs, localPos) && !isDoorBlockedByRedWall(obs, obstacles, playerLayer)) {
+    if (obs.isDoor && obs.door && !obs.door.locked && !isDoorBlockedByRedWall(obs, obstacles, floor)) {
       if (!obs.door.open) {
-        unlockedClosedDoors.push({ obs, b });
+        if (canPlayerOpenDoorFrom(obs, localPos)) {
+          unlockedClosedDoors.push({ obs, b });
+          continue;
+        }
       } else {
         unlockedOpenDoors.push({ obs, b });
+        continue;
       }
-      continue;
     }
 
     const code = canMeleeBreakObstacle(obs) ? 2 : 255;
-    if (code === 255) {
-      hardRedWalls.push({ obs, b });
-    }
-    const effPad = pad;
+    const effPad = NAV_LETHAL_PAD;
     const gx0 = clamp(Math.floor((b.minX - effPad - ox) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
     const gx1 = clamp(Math.ceil((b.maxX + effPad - ox) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
     const gy0 = clamp(Math.floor((b.minY - effPad - oy) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
@@ -14275,7 +14272,7 @@ function navComputeGridAStar(localPos, goalPos, ignoreGoalObs, obstacles, hazard
 
     for (let gy = gy0; gy <= gy1; gy++) {
       const wy = oy + (gy - NAV_GRID_HALF) * NAV_CELL;
-      const row = gy * NAV_GRID_DIM;
+      const row = base + gy * NAV_GRID_DIM;
       for (let gx = gx0; gx <= gx1; gx++) {
         const idx = row + gx;
         if (navCellCost[idx] === 255) continue;
@@ -14290,7 +14287,7 @@ function navComputeGridAStar(localPos, goalPos, ignoreGoalObs, obstacles, hazard
     }
   }
 
-  // Carve tightly-centered unlocked closed doorway channels (halfSpan = 0.25u away from jambs)
+  // Unlocked closed doorway channels (code = 1, traversable via F)
   for (let i = 0; i < unlockedClosedDoors.length; i++) {
     const { b } = unlockedClosedDoors[i];
     const w = b.maxX - b.minX;
@@ -14298,104 +14295,57 @@ function navComputeGridAStar(localPos, goalPos, ignoreGoalObs, obstacles, hazard
     const cx = (b.minX + b.maxX) * 0.5;
     const cy = (b.minY + b.maxY) * 0.5;
     if (w >= h) {
-      navMarkWorldBox(cx - 0.25, cx + 0.25, b.minY - 1.35, b.maxY + 1.35, ox, oy, 1, true);
+      navMarkWorldBox(floor, cx - 0.35, cx + 0.35, b.minY - 1.2, b.maxY + 1.2, ox, oy, 1, true);
     } else {
-      navMarkWorldBox(b.minX - 1.35, b.maxX + 1.35, cy - 0.25, cy + 0.25, ox, oy, 1, true);
+      navMarkWorldBox(floor, b.minX - 1.2, b.maxX + 1.2, cy - 0.35, cy + 0.35, ox, oy, 1, true);
     }
   }
 
-  // Carve tightly-centered open doorway openings (code = 4) around closedPos, then rasterize swung leaf (code = 3)
-  const sampleCellCost = (wx, wy) => {
-    const g = worldToGrid(wx, wy);
-    return navCellCost[g.gy * NAV_GRID_DIM + g.gx];
+  // Open doorways: keep closedPos threshold clear (code = 4) and rasterize swung leaf as soft-avoided (code = 3)
+  const sampleCost = (wx, wy) => {
+    const gx = clamp(Math.round((wx - ox) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
+    const gy = clamp(Math.round((wy - oy) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
+    return navCellCost[base + gy * NAV_GRID_DIM + gx];
   };
   for (let i = 0; i < unlockedOpenDoors.length; i++) {
     const { obs } = unlockedOpenDoors[i];
     const cp = obs.door.closedPos;
     if (cp) {
-      const isWallX = sampleCellCost(cp.x - 1.5, cp.y) === 255 && sampleCellCost(cp.x + 1.5, cp.y) === 255;
-      const isWallY = sampleCellCost(cp.x, cp.y - 1.5) === 255 && sampleCellCost(cp.x, cp.y + 1.5) === 255;
+      const isWallX = sampleCost(cp.x - 1.5, cp.y) === 255 && sampleCost(cp.x + 1.5, cp.y) === 255;
+      const isWallY = sampleCost(cp.x, cp.y - 1.5) === 255 && sampleCost(cp.x, cp.y + 1.5) === 255;
       if (isWallX && !isWallY) {
-        navMarkWorldBox(cp.x - 0.25, cp.x + 0.25, cp.y - 1.35, cp.y + 1.35, ox, oy, 4, true);
+        navMarkWorldBox(floor, cp.x - 0.35, cp.x + 0.35, cp.y - 1.2, cp.y + 1.2, ox, oy, 4, true);
       } else if (isWallY && !isWallX) {
-        navMarkWorldBox(cp.x - 1.35, cp.x + 1.35, cp.y - 0.25, cp.y + 0.25, ox, oy, 4, true);
+        navMarkWorldBox(floor, cp.x - 1.2, cp.x + 1.2, cp.y - 0.35, cp.y + 0.35, ox, oy, 4, true);
       } else {
-        navMarkWorldBox(cp.x - 0.35, cp.x + 0.35, cp.y - 0.35, cp.y + 0.35, ox, oy, 4, true);
+        navMarkWorldBox(floor, cp.x - 0.35, cp.x + 0.35, cp.y - 0.35, cp.y + 0.35, ox, oy, 4, true);
       }
     }
   }
   for (let i = 0; i < unlockedOpenDoors.length; i++) {
     const { obs, b } = unlockedOpenDoors[i];
-    const effPad = 0.98;
+    const effPad = NAV_OPEN_DOOR_PAD;
     const gx0 = clamp(Math.floor((b.minX - effPad - ox) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
     const gx1 = clamp(Math.ceil((b.maxX + effPad - ox) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
     const gy0 = clamp(Math.floor((b.minY - effPad - oy) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
     const gy1 = clamp(Math.ceil((b.maxY + effPad - oy) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
     for (let gy = gy0; gy <= gy1; gy++) {
       const wy = oy + (gy - NAV_GRID_HALF) * NAV_CELL;
-      const row = gy * NAV_GRID_DIM;
+      const row = base + gy * NAV_GRID_DIM;
       for (let gx = gx0; gx <= gx1; gx++) {
         const idx = row + gx;
         if (navCellCost[idx] === 255 || navCellCost[idx] === 4) continue;
         const wx = ox + (gx - NAV_GRID_HALF) * NAV_CELL;
         if (pointInCollider({ x: wx, y: wy }, obs.collider, effPad)) {
-          if (3 > navCellCost[idx]) {
-            navCellCost[idx] = 3;
-          }
+          if (3 > navCellCost[idx]) navCellCost[idx] = 3;
         }
       }
     }
   }
 
-  // Carve narrow stair-shaft centerlines (Survev stairs can be 2.5u-3.0u wide; 2x1.15u wall pad would seal them completely!)
-  // Only replaces over-padded 255 cells that have NO real hard red wall/locked door within 0.52u; preserves breakable code=2!
-  const stairs = getAllStairs();
-  for (let i = 0; i < stairs.length; i++) {
-    const st = stairs[i];
-    if (!st || st.lootOnly || !st.collision || !st.downDir) continue;
-    const sb = (st.collision.min && st.collision.max) ? st.collision : getColliderBounds(st.collision);
-    if (!sb || !sb.min || !sb.max) continue;
-    if (sb.max.x < minWX || sb.min.x > maxWX || sb.max.y < minWY || sb.min.y > maxWY) continue;
-
-    const scx = (sb.min.x + sb.max.x) * 0.5;
-    const scy = (sb.min.y + sb.max.y) * 0.5;
-    const isVert = Math.abs(st.downDir.y) >= Math.abs(st.downDir.x);
-    const cMinX = isVert ? (scx - 0.52) : (sb.min.x - 1.25);
-    const cMaxX = isVert ? (scx + 0.52) : (sb.max.x + 1.25);
-    const cMinY = isVert ? (sb.min.y - 1.25) : (scy - 0.52);
-    const cMaxY = isVert ? (sb.max.y + 1.25) : (scy + 0.52);
-
-    const gx0 = clamp(Math.floor((cMinX - ox) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
-    const gx1 = clamp(Math.ceil((cMaxX - ox) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
-    const gy0 = clamp(Math.floor((cMinY - oy) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
-    const gy1 = clamp(Math.ceil((cMaxY - oy) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1);
-
-    for (let gy = gy0; gy <= gy1; gy++) {
-      const wy = oy + (gy - NAV_GRID_HALF) * NAV_CELL;
-      const row = gy * NAV_GRID_DIM;
-      for (let gx = gx0; gx <= gx1; gx++) {
-        const idx = row + gx;
-        if (navCellCost[idx] !== 255) continue;
-        const wx = ox + (gx - NAV_GRID_HALF) * NAV_CELL;
-        let hitHard = false;
-        for (let w = 0; w < hardRedWalls.length; w++) {
-          const hw = hardRedWalls[w];
-          if (hw.b.maxX < wx - 0.65 || hw.b.minX > wx + 0.65 || hw.b.maxY < wy - 0.65 || hw.b.minY > wy + 0.65) continue;
-          if (pointInCollider({ x: wx, y: wy }, hw.obs.collider, 0.52)) {
-            hitHard = true;
-            break;
-          }
-        }
-        if (!hitHard) {
-          navCellCost[idx] = 4;
-        }
-      }
-    }
-  }
-
-  // Mark wall-proximity halo around hard red walls (keeps paths centered through corridors & doors)
+  // ROS2 Dual-Zone Soft Inflation Halo: Ring 1 (value 2) adjacent to lethal 255; Ring 2 (value 1) adjacent to Ring 1
   for (let gy = 1; gy < NAV_GRID_DIM - 1; gy++) {
-    const row = gy * NAV_GRID_DIM;
+    const row = base + gy * NAV_GRID_DIM;
     for (let gx = 1; gx < NAV_GRID_DIM - 1; gx++) {
       const idx = row + gx;
       if (navCellCost[idx] !== 0) continue;
@@ -14403,21 +14353,159 @@ function navComputeGridAStar(localPos, goalPos, ignoreGoalObs, obstacles, hazard
         navCellCost[idx - 1] === 255 || navCellCost[idx + 1] === 255 ||
         navCellCost[idx - NAV_GRID_DIM] === 255 || navCellCost[idx + NAV_GRID_DIM] === 255
       ) {
-        navWallHalo[idx] = 1;
+        navSoftHalo[idx] = 2;
       }
     }
   }
+  for (let gy = 1; gy < NAV_GRID_DIM - 1; gy++) {
+    const row = base + gy * NAV_GRID_DIM;
+    for (let gx = 1; gx < NAV_GRID_DIM - 1; gx++) {
+      const idx = row + gx;
+      if (navCellCost[idx] !== 0 || navSoftHalo[idx] !== 0) continue;
+      if (
+        navSoftHalo[idx - 1] === 2 || navSoftHalo[idx + 1] === 2 ||
+        navSoftHalo[idx - NAV_GRID_DIM] === 2 || navSoftHalo[idx + NAV_GRID_DIM] === 2
+      ) {
+        navSoftHalo[idx] = 1;
+      }
+    }
+  }
+}
 
+function navSnapFreeCellOnFloor(floor, gx0, gy0, maxRad = 3) {
+  const base = floor * NAV_LAYER_SIZE;
+  const c0 = base + gy0 * NAV_GRID_DIM + gx0;
+  if (navCellCost[c0] !== 255) return { gx: gx0, gy: gy0, idx: c0, snapped: false };
+  let bestIdx = -1;
+  let bestGx = gx0;
+  let bestGy = gy0;
+  let bestD = Infinity;
+  for (let r = 1; r <= maxRad && bestIdx === -1; r++) {
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+        const nx = gx0 + dx;
+        const ny = gy0 + dy;
+        if (nx < 0 || nx >= NAV_GRID_DIM || ny < 0 || ny >= NAV_GRID_DIM) continue;
+        const nIdx = base + ny * NAV_GRID_DIM + nx;
+        if (navCellCost[nIdx] === 255) continue;
+        const d = dx * dx + dy * dy + (navCellCost[nIdx] === 0 ? 0 : 0.4);
+        if (d < bestD) {
+          bestD = d;
+          bestIdx = nIdx;
+          bestGx = nx;
+          bestGy = ny;
+        }
+      }
+    }
+  }
+  return bestIdx !== -1
+    ? { gx: bestGx, gy: bestGy, idx: bestIdx, snapped: true }
+    : { gx: gx0, gy: gy0, idx: -1, snapped: false };
+}
+
+/**
+ * Unified 2-Layer Grid A* over (gx, gy, floor in {0, 1}) with Stair Off-Mesh Portal Edges.
+ * Automatically solves multi-wing bunkers (e.g., Hydra 3 stairs + locked sliding doors) on tick 1
+ * with ZERO external stair heuristics, blacklists, or magic weights!
+ */
+function navComputeMultiLayerAStar(
+  localPos,
+  startFloor,
+  goalPos,
+  goalFloor,
+  ignoreGoalObs,
+  obstacles0,
+  obstacles1,
+  hazards,
+  sense,
+  ignoreGas,
+  isClampedLongGoal
+) {
+  const ox = Math.floor(localPos.x / NAV_CELL) * NAV_CELL;
+  const oy = Math.floor(localPos.y / NAV_CELL) * NAV_CELL;
+
+  const worldToGrid = (wx, wy) => ({
+    gx: clamp(Math.round((wx - ox) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1),
+    gy: clamp(Math.round((wy - oy) / NAV_CELL) + NAV_GRID_HALF, 0, NAV_GRID_DIM - 1)
+  });
+  const gridToWorld = (gx, gy) => ({
+    x: ox + (gx - NAV_GRID_HALF) * NAV_CELL,
+    y: oy + (gy - NAV_GRID_HALF) * NAV_CELL
+  });
+
+  const minWX = ox - NAV_GRID_HALF * NAV_CELL - 3;
+  const maxWX = ox + NAV_GRID_HALF * NAV_CELL + 3;
+  const minWY = oy - NAV_GRID_HALF * NAV_CELL - 3;
+  const maxWY = oy + NAV_GRID_HALF * NAV_CELL + 3;
+
+  const stairLinks = navBuildStairLinks(minWX, maxWX, minWY, maxWY);
+  const useBothFloors = (startFloor !== goalFloor) || stairLinks.length > 0;
+
+  const obsAtCell = new Map();
+  if (useBothFloors) {
+    navRasterizeFloor(0, obstacles0, goalFloor === 0 ? ignoreGoalObs : null, localPos, ox, oy, minWX, maxWX, minWY, maxWY, obsAtCell);
+    navRasterizeFloor(1, obstacles1, goalFloor === 1 ? ignoreGoalObs : null, localPos, ox, oy, minWX, maxWX, minWY, maxWY, obsAtCell);
+  } else {
+    const activeObs = startFloor === 0 ? obstacles0 : obstacles1;
+    navRasterizeFloor(startFloor, activeObs, ignoreGoalObs, localPos, ox, oy, minWX, maxWX, minWY, maxWY, obsAtCell);
+  }
+
+  // Bind each stair Off-Mesh Link to its walkable mouth cells on floor 0 and floor 1
+  const portalsByNode = new Map(); // nodeIdx -> Array<{ toNode, cost, link, fromFloor, toFloor }>
+  if (useBothFloors && stairLinks.length > 0) {
+    for (let i = 0; i < stairLinks.length; i++) {
+      const link = stairLinks[i];
+      // Gas safety check on surface mouth when not ignoring gas
+      if (!ignoreGas && sense?.gas?.hasLiveRedGas && !sense.gas.inGas && !wmIsPointSafeFromGas(link.mouth0, sense.gas, 3.5)) {
+        continue;
+      }
+      const g0 = worldToGrid(link.mouth0.x, link.mouth0.y);
+      const g1 = worldToGrid(link.mouth1.x, link.mouth1.y);
+      const s0 = navSnapFreeCellOnFloor(0, g0.gx, g0.gy, 2);
+      const s1 = navSnapFreeCellOnFloor(1, g1.gx, g1.gy, 2);
+      if (s0.idx === -1 || s1.idx === -1) continue;
+      link.node0 = s0.idx;
+      link.node1 = s1.idx;
+
+      let arr0 = portalsByNode.get(s0.idx);
+      if (!arr0) { arr0 = []; portalsByNode.set(s0.idx, arr0); }
+      arr0.push({ toNode: s1.idx, cost: link.traverseCost, link, fromFloor: 0, toFloor: 1 });
+
+      let arr1 = portalsByNode.get(s1.idx);
+      if (!arr1) { arr1 = []; portalsByNode.set(s1.idx, arr1); }
+      arr1.push({ toNode: s0.idx, cost: link.traverseCost, link, fromFloor: 1, toFloor: 0 });
+    }
+  }
+
+  const startG = worldToGrid(localPos.x, localPos.y);
+  const startBase = startFloor * NAV_LAYER_SIZE;
+  const startIdx = startBase + startG.gy * NAV_GRID_DIM + startG.gx;
+
+  const targetG = worldToGrid(goalPos.x, goalPos.y);
+  const goalSnap = navSnapFreeCellOnFloor(goalFloor, targetG.gx, targetG.gy, 5);
+  if (goalSnap.idx === -1) {
+    return { waypoints: [], firstLink: null, breachObstacle: null, unreachable: true, goalWasSnapped: false };
+  }
+  const goalNodeIdx = goalSnap.idx;
+  const goalGx = goalSnap.gx;
+  const goalGy = goalSnap.gy;
+  const goalWasSnapped = goalSnap.snapped;
+
+  if (startIdx === goalNodeIdx) {
+    return { waypoints: [{ x: goalPos.x, y: goalPos.y }], firstLink: null, breachObstacle: null, unreachable: false, goalWasSnapped: false };
+  }
+
+  // Ensure bot's start cell is passable, and unseal cardinally-clear immediate neighbors if wedged against wall
   navCellCost[startIdx] = 0;
-  // Unseal guard: only free physically-clear cardinal neighbors around start cell
+  const startObs = startFloor === 0 ? obstacles0 : obstacles1;
   const card = [[1, 0], [-1, 0], [0, 1], [0, -1]];
   let hasPassableNeighbor = false;
   for (let c = 0; c < 4; c++) {
-    const nx = start.gx + card[c][0];
-    const ny = start.gy + card[c][1];
+    const nx = startG.gx + card[c][0];
+    const ny = startG.gy + card[c][1];
     if (nx >= 0 && nx < NAV_GRID_DIM && ny >= 0 && ny < NAV_GRID_DIM) {
-      const nc = navCellCost[ny * NAV_GRID_DIM + nx];
-      if (nc === 0 || nc === 1 || nc === 4) {
+      if (navCellCost[startBase + ny * NAV_GRID_DIM + nx] !== 255) {
         hasPassableNeighbor = true;
         break;
       }
@@ -14425,86 +14513,31 @@ function navComputeGridAStar(localPos, goalPos, ignoreGoalObs, obstacles, hazard
   }
   if (!hasPassableNeighbor) {
     for (let c = 0; c < 4; c++) {
-      const nx = start.gx + card[c][0];
-      const ny = start.gy + card[c][1];
+      const nx = startG.gx + card[c][0];
+      const ny = startG.gy + card[c][1];
       if (nx < 0 || nx >= NAV_GRID_DIM || ny < 0 || ny >= NAV_GRID_DIM) continue;
-      const nWorld = gridToWorld(nx, ny);
-      if (!navWalkSegmentHitsRedWall(localPos, nWorld, obstacles, playerLayer, ignoreGoalObs, 0.25)) {
-        navCellCost[ny * NAV_GRID_DIM + nx] = 0;
+      const nPt = gridToWorld(nx, ny);
+      if (!navWalkSegmentHitsRedWall(localPos, nPt, startObs, startFloor, ignoreGoalObs, 0.32)) {
+        navCellCost[startBase + ny * NAV_GRID_DIM + nx] = 0;
       }
     }
   }
 
-  // Wall-safe Goal Snap (Suroi parity): never snap through a solid wall across from goalPos!
-  let goalNodeIdx = goalIdx;
-  let goalGx = target.gx;
-  let goalGy = target.gy;
-  let goalWasSnapped = false;
-  if (navCellCost[goalNodeIdx] === 255) {
-    let bestSnapIdx = -1;
-    let bestSnapD = Infinity;
-    for (let rad = 1; rad <= 6 && bestSnapIdx === -1; rad++) {
-      for (let dy = -rad; dy <= rad; dy++) {
-        for (let dx = -rad; dx <= rad; dx++) {
-          const nx = target.gx + dx;
-          const ny = target.gy + dy;
-          if (nx < 0 || nx >= NAV_GRID_DIM || ny < 0 || ny >= NAV_GRID_DIM) continue;
-          const ni = ny * NAV_GRID_DIM + nx;
-          if (navCellCost[ni] === 255) continue;
-          const cWorld = gridToWorld(nx, ny);
-          if (navWalkSegmentHitsRedWall(cWorld, goalPos, obstacles, playerLayer, ignoreGoalObs, 0.2)) continue;
-          const sd = dx * dx + dy * dy;
-          if (sd < bestSnapD) {
-            bestSnapD = sd;
-            bestSnapIdx = ni;
-          }
-        }
-      }
-    }
-    if (bestSnapIdx === -1 && isClampedLongGoal) {
-      let bestLongD = Infinity;
-      for (let rad = 1; rad <= 14; rad++) {
-        for (let dy = -rad; dy <= rad; dy++) {
-          for (let dx = -rad; dx <= rad; dx++) {
-            const nx = target.gx + dx;
-            const ny = target.gy + dy;
-            if (nx < 0 || nx >= NAV_GRID_DIM || ny < 0 || ny >= NAV_GRID_DIM) continue;
-            const ni = ny * NAV_GRID_DIM + nx;
-            if (navCellCost[ni] === 255) continue;
-            const cWorld = gridToWorld(nx, ny);
-            const ld = Math.hypot(cWorld.x - goalPos.x, cWorld.y - goalPos.y);
-            if (ld < bestLongD) {
-              bestLongD = ld;
-              bestSnapIdx = ni;
-            }
-          }
-        }
-        if (bestSnapIdx !== -1) break;
-      }
-    }
-    if (bestSnapIdx !== -1) {
-      goalNodeIdx = bestSnapIdx;
-      goalGx = goalNodeIdx % NAV_GRID_DIM;
-      goalGy = (goalNodeIdx / NAV_GRID_DIM) | 0;
-      goalWasSnapped = true;
-      if (goalNodeIdx === startIdx) {
-        return { waypoints: [gridToWorld(goalGx, goalGy)], breachObstacle: null, unreachable: false, goalWasSnapped: true };
-      }
-    } else if (!isClampedLongGoal) {
-      return { waypoints: [], breachObstacle: null, unreachable: true, goalWasSnapped: false };
-    }
+  // Zero-alloc binary min-heap
+  navClosed.fill(0, 0, useBothFloors ? NAV_TOTAL_NODES : NAV_LAYER_SIZE);
+  if (!useBothFloors && startFloor === 1) {
+    navClosed.fill(0, NAV_LAYER_SIZE, NAV_TOTAL_NODES);
   }
-
   navCurrentStamp++;
-  if (navCurrentStamp > 1e9) {
+  if (navCurrentStamp >= 0x7ffffff0) {
     navVisitedStamp.fill(0);
     navCurrentStamp = 1;
   }
 
   let heapSize = 0;
-  const heapPush = (idx, f) => {
+  const heapPush = (node, f) => {
     let i = heapSize++;
-    navHeapIdx[i] = idx;
+    navHeapIdx[i] = node;
     navHeapF[i] = f;
     while (i > 0) {
       const p = (i - 1) >> 1;
@@ -14528,19 +14561,24 @@ function navComputeGridAStar(localPos, goalPos, ignoreGoalObs, obstacles, hazard
         if (l < heapSize && navHeapF[l] < navHeapF[sm]) sm = l;
         if (r < heapSize && navHeapF[r] < navHeapF[sm]) sm = r;
         if (sm === i) break;
-        const ti = navHeapIdx[i]; navHeapIdx[i] = navHeapIdx[sm]; navHeapIdx[sm] = ti;
-        const tf = navHeapF[i]; navHeapF[i] = navHeapF[sm]; navHeapF[sm] = tf;
+        const ti = navHeapIdx[sm]; navHeapIdx[sm] = navHeapIdx[i]; navHeapIdx[i] = ti;
+        const tf = navHeapF[sm]; navHeapF[sm] = navHeapF[i]; navHeapF[i] = tf;
         i = sm;
       }
     }
     return top;
   };
 
+  const calcHeuristic = (fl, gx, gy) => {
+    const d2 = Math.hypot(goalGx - gx, goalGy - gy);
+    return fl === goalFloor ? d2 : (d2 + 4.0);
+  };
+
   navVisitedStamp[startIdx] = navCurrentStamp;
   navGScore[startIdx] = 0;
-  navCameFrom[startIdx] = -1;
-  const h0 = Math.hypot(goalGx - start.gx, goalGy - start.gy);
+  const h0 = calcHeuristic(startFloor, startG.gx, startG.gy);
   navFScore[startIdx] = h0;
+  navCameFrom[startIdx] = -1;
   heapPush(startIdx, h0);
 
   const dirs = [
@@ -14550,8 +14588,10 @@ function navComputeGridAStar(localPos, goalPos, ignoreGoalObs, obstacles, hazard
 
   let bestNode = startIdx;
   let bestH = h0;
+  let bestGoalFloorNode = startFloor === goalFloor ? startIdx : -1;
+  let bestGoalFloorH = startFloor === goalFloor ? h0 : Infinity;
   let expanded = 0;
-  const MAX_EXPAND = NAV_GRID_SIZE;
+  const MAX_EXPAND = useBothFloors ? NAV_TOTAL_NODES : NAV_LAYER_SIZE;
   let found = false;
 
   const checkGas = !ignoreGas && sense?.gas?.hasLiveRedGas && !sense.gas.inGas;
@@ -14568,37 +14608,48 @@ function navComputeGridAStar(localPos, goalPos, ignoreGoalObs, obstacles, hazard
     }
     expanded++;
 
-    const cx = cur % NAV_GRID_DIM;
-    const cy = (cur / NAV_GRID_DIM) | 0;
+    const curFloor = cur >= NAV_LAYER_SIZE ? 1 : 0;
+    const localIdx = cur - curFloor * NAV_LAYER_SIZE;
+    const cx = localIdx % NAV_GRID_DIM;
+    const cy = (localIdx / NAV_GRID_DIM) | 0;
+    const curG = navGScore[cur];
+
     if (cur !== startIdx) {
-      const curH = Math.hypot(goalGx - cx, goalGy - cy);
+      const curH = calcHeuristic(curFloor, cx, cy);
+      if (curFloor === goalFloor && curH < bestGoalFloorH) {
+        bestGoalFloorH = curH;
+        bestGoalFloorNode = cur;
+      }
       if (curH < bestH) {
         bestH = curH;
         bestNode = cur;
       }
     }
-    const curG = navGScore[cur];
 
+    // 1. Expand 8-connected planar neighbors on curFloor
+    const floorBase = curFloor * NAV_LAYER_SIZE;
     for (let d = 0; d < 8; d++) {
       const nx = cx + dirs[d][0];
       const ny = cy + dirs[d][1];
       if (nx < 0 || nx >= NAV_GRID_DIM || ny < 0 || ny >= NAV_GRID_DIM) continue;
-      const nIdx = ny * NAV_GRID_DIM + nx;
+      const nIdx = floorBase + ny * NAV_GRID_DIM + nx;
       const cCode = navCellCost[nIdx];
       if (cCode === 255) continue;
 
       if (d >= 4) {
-        if (navCellCost[cy * NAV_GRID_DIM + nx] === 255 || navCellCost[ny * NAV_GRID_DIM + cx] === 255) {
+        if (navCellCost[floorBase + cy * NAV_GRID_DIM + nx] === 255 ||
+            navCellCost[floorBase + ny * NAV_GRID_DIM + cx] === 255) {
           continue;
         }
       }
 
       let stepCost = dirs[d][2];
-      if (cCode === 4) stepCost += 0.15;      // Open unlocked doorway center
-      else if (cCode === 1) stepCost += 0.7;  // Closed unlocked door center (auto-open)
-      else if (cCode === 3) stepCost += 3.5;  // Open door leaf (steer cleanly around)
-      else if (cCode === 2) stepCost += 65.0; // Breakable yellow obstacle (Suroi-style strong preference for open detours/doors)
-      else if (navWallHalo[nIdx] === 1) stepCost += 2.4; // Wall-proximity halo keeps path centered away from jambs
+      if (cCode === 4) stepCost += 0.12;
+      else if (cCode === 1) stepCost += 0.55;
+      else if (cCode === 3) stepCost += 4.5;
+      else if (cCode === 2) stepCost += 65.0;
+      else if (navSoftHalo[nIdx] === 2) stepCost += 3.0;
+      else if (navSoftHalo[nIdx] === 1) stepCost += 0.8;
 
       if (checkGas || hasHazards) {
         const wx = ox + (nx - NAV_GRID_HALF) * NAV_CELL;
@@ -14621,121 +14672,314 @@ function navComputeGridAStar(localPos, goalPos, ignoreGoalObs, obstacles, hazard
         navVisitedStamp[nIdx] = navCurrentStamp;
         navGScore[nIdx] = candG;
         navCameFrom[nIdx] = cur;
-        const h = Math.hypot(goalGx - nx, goalGy - ny);
-        const f = candG + h * 1.08;
+        const h = calcHeuristic(curFloor, nx, ny);
+        const f = candG + h * 1.06;
         navFScore[nIdx] = f;
         heapPush(nIdx, f);
       }
     }
-  }
 
-  if (!found) {
-    const endGx = bestNode % NAV_GRID_DIM;
-    const endGy = (bestNode / NAV_GRID_DIM) | 0;
-    const endWorld = gridToWorld(endGx, endGy);
-    const hitWallAfterBest = !!navWalkSegmentHitsRedWall(endWorld, goalPos, obstacles, playerLayer, ignoreGoalObs, 0.25);
-    if (!isClampedLongGoal && (bestH > 3.5 || hitWallAfterBest)) {
-      return { waypoints: [], breachObstacle: null, unreachable: true, goalWasSnapped };
+    // 2. Expand Off-Mesh Stair Portal Edges at cur
+    const portals = portalsByNode.get(cur);
+    if (portals) {
+      for (let p = 0; p < portals.length; p++) {
+        const edge = portals[p];
+        const nIdx = edge.toNode;
+        if (navClosed[nIdx]) continue;
+        const candG = curG + edge.cost;
+        if (navVisitedStamp[nIdx] !== navCurrentStamp || candG < navGScore[nIdx]) {
+          navVisitedStamp[nIdx] = navCurrentStamp;
+          navGScore[nIdx] = candG;
+          navCameFrom[nIdx] = cur;
+          const nLocal = nIdx - edge.toFloor * NAV_LAYER_SIZE;
+          const h = calcHeuristic(edge.toFloor, nLocal % NAV_GRID_DIM, (nLocal / NAV_GRID_DIM) | 0);
+          const f = candG + h * 1.06;
+          navFScore[nIdx] = f;
+          heapPush(nIdx, f);
+        }
+      }
     }
   }
 
-  const rawIdxs = [];
-  let node = found ? goalNodeIdx : bestNode;
+  let endNode = found ? goalNodeIdx : (bestGoalFloorNode !== -1 ? bestGoalFloorNode : bestNode);
+  if (!found) {
+    const endFl = endNode >= NAV_LAYER_SIZE ? 1 : 0;
+    const endLocal = endNode - endFl * NAV_LAYER_SIZE;
+    const endWorld = gridToWorld(endLocal % NAV_GRID_DIM, (endLocal / NAV_GRID_DIM) | 0);
+    const endObs = endFl === 0 ? obstacles0 : obstacles1;
+    const hitWallAfterBest = endFl !== goalFloor || !!navWalkSegmentHitsRedWall(endWorld, goalPos, endObs, goalFloor, ignoreGoalObs, 0.25);
+    const bestCheckH = endFl === goalFloor ? bestGoalFloorH : bestH;
+    // Cross-floor failure (never reached destination floor through any stair) is ALWAYS unreachable,
+    // even for clamped long-range goals.
+    if (endFl !== goalFloor || (!isClampedLongGoal && (bestCheckH > 3.5 || hitWallAfterBest))) {
+      return { waypoints: [], firstLink: null, breachObstacle: null, unreachable: true, goalWasSnapped };
+    }
+  }
+
+  // Reconstruct full 2-layer node chain
+  const rawNodes = [];
+  let node = endNode;
   while (node !== -1 && node !== startIdx) {
-    rawIdxs.push(node);
+    rawNodes.push(node);
     node = navCameFrom[node];
   }
-  rawIdxs.reverse();
+  rawNodes.reverse();
 
+  if (rawNodes.length === 0) {
+    return { waypoints: [], firstLink: null, breachObstacle: null, unreachable: !found, goalWasSnapped };
+  }
+
+  // Extract the continuous segment on `startFloor` up to either the first Off-Mesh Stair Link or the goal
+  let firstLink = null;
   let firstBreach = null;
-  const rawPts = [];
-  for (let i = 0; i < rawIdxs.length; i++) {
-    const idx = rawIdxs[i];
+  const startFloorPts = [];
+  let prevNode = startIdx;
+
+  for (let i = 0; i < rawNodes.length; i++) {
+    const idx = rawNodes[i];
+    const fl = idx >= NAV_LAYER_SIZE ? 1 : 0;
+    const prevFl = prevNode >= NAV_LAYER_SIZE ? 1 : 0;
+    if (fl !== prevFl) {
+      // Crossed an Off-Mesh Stair Portal Edge from prevNode (prevFl) -> idx (fl)
+      const portals = portalsByNode.get(prevNode);
+      if (portals) {
+        for (let p = 0; p < portals.length; p++) {
+          if (portals[p].toNode === idx) {
+            firstLink = {
+              link: portals[p].link,
+              fromFloor: portals[p].fromFloor,
+              toFloor: portals[p].toFloor,
+            };
+            break;
+          }
+        }
+      }
+      break;
+    }
     if (!firstBreach && navCellCost[idx] === 2) {
       firstBreach = obsAtCell.get(idx) || null;
     }
-    const gx = idx % NAV_GRID_DIM;
-    const gy = (idx / NAV_GRID_DIM) | 0;
-    rawPts.push(gridToWorld(gx, gy));
+    const localIdx = idx - fl * NAV_LAYER_SIZE;
+    startFloorPts.push(gridToWorld(localIdx % NAV_GRID_DIM, (localIdx / NAV_GRID_DIM) | 0));
+    prevNode = idx;
   }
 
-  if (found && !firstBreach && !goalWasSnapped && rawPts.length > 0) {
-    rawPts[rawPts.length - 1] = { x: goalPos.x, y: goalPos.y };
+  if (firstLink) {
+    const entryMouth = firstLink.fromFloor === 0 ? firstLink.link.mouth0 : firstLink.link.mouth1;
+    if (startFloorPts.length === 0) {
+      startFloorPts.push({ x: entryMouth.x, y: entryMouth.y });
+    } else {
+      startFloorPts[startFloorPts.length - 1] = { x: entryMouth.x, y: entryMouth.y };
+    }
+  } else if (found && !firstBreach && !goalWasSnapped && startFloorPts.length > 0) {
+    startFloorPts[startFloorPts.length - 1] = { x: goalPos.x, y: goalPos.y };
   }
 
-  const unreachable = !found && rawPts.length === 0;
-  if (rawPts.length === 0) {
-    return { waypoints: [], breachObstacle: firstBreach, unreachable, goalWasSnapped };
-  }
-
-  // String-pulling LOS smoothing (checks BOTH grid LOS + padded physical wall clearance)
+  // String-pulling LOS smoothing on startFloor
   const smoothed = [];
   let anchor = localPos;
   let i = 0;
-  while (i < rawPts.length) {
+  while (i < startFloorPts.length) {
     const gA = worldToGrid(anchor.x, anchor.y);
     let farthest = i;
-    for (let j = rawPts.length - 1; j > i; j--) {
-      const gB = worldToGrid(rawPts[j].x, rawPts[j].y);
+    for (let j = startFloorPts.length - 1; j > i; j--) {
+      const gB = worldToGrid(startFloorPts[j].x, startFloorPts[j].y);
       if (
-        navCellHasLOS(gA.gx, gA.gy, gB.gx, gB.gy) &&
-        !navWalkSegmentHitsRedWall(anchor, rawPts[j], obstacles, playerLayer, ignoreGoalObs, pad)
+        navCellHasLOS(startFloor, gA.gx, gA.gy, gB.gx, gB.gy) &&
+        !navWalkSegmentHitsRedWall(anchor, startFloorPts[j], startObs, startFloor, ignoreGoalObs, NAV_LETHAL_PAD)
       ) {
         farthest = j;
         break;
       }
     }
-    smoothed.push(rawPts[farthest]);
-    anchor = rawPts[farthest];
+    smoothed.push(startFloorPts[farthest]);
+    anchor = startFloorPts[farthest];
     i = farthest + 1;
   }
 
   return {
-    waypoints: smoothed.length > 0 ? smoothed : [{ x: goalPos.x, y: goalPos.y }],
+    waypoints: smoothed.length > 0 ? smoothed : startFloorPts,
+    firstLink,
     breachObstacle: firstBreach,
-    unreachable,
+    unreachable: false,
     goalWasSnapped
   };
 }
 
 /**
- * Main Survev A* Movement Planner with 2.0s stuck/oscillation detector & forward-corridor breach.
+ * Detour-style Off-Mesh Link Traversal Controller:
+ * Drives the agent monotonically along the staircase centerline from entryMouth -> exitMouth
+ * with gentle lateral centering so it never snags on side walls or oscillates back into A*.
+ */
+function navStepOffMeshLink(active, localPos, playerLayer, rawGoalPos, now) {
+  const { link, fromFloor, toFloor } = active;
+  const onStairLayer = (playerLayer & 2) !== 0;
+  const curFloor = playerLayer & 1;
+
+  // Direction along stair from fromFloor -> toFloor
+  const goingDown = toFloor === 1;
+  const fwdX = goingDown ? link.ux : -link.ux;
+  const fwdY = goingDown ? link.uy : -link.uy;
+  const exitMouth = goingDown ? link.mouth1 : link.mouth0;
+  const entryMouth = goingDown ? link.mouth0 : link.mouth1;
+
+  // Progress along centerline relative to stair center
+  const relX = localPos.x - link.center.x;
+  const relY = localPos.y - link.center.y;
+  const along = relX * fwdX + relY * fwdY;        // negative at entry, positive at exit
+  const lat = relX * (-fwdY) + relY * fwdX;       // signed perpendicular offset from centerline
+
+  // Completion check: arrived cleanly on destination floor, off stair collider, and past mouth
+  if (!onStairLayer && curFloor === toFloor && along >= link.halfAlong + 0.35) {
+    return { done: true };
+  }
+
+  // Stuck / timeout safety abort
+  if (now - active.startedAt > 4800) {
+    return { abort: true };
+  }
+  if (now - active.lastCheckAt >= 1600) {
+    const moved = Math.hypot(localPos.x - active.lastCheckPos.x, localPos.y - active.lastCheckPos.y);
+    if (moved < 0.45) {
+      return { abort: true };
+    }
+    active.lastCheckAt = now;
+    active.lastCheckPos = { x: localPos.x, y: localPos.y };
+  }
+
+  // Smooth centerline-following steering: forward along stair + proportional lateral centering
+  const corrMag = clamp(-lat * 0.72, -0.68, 0.68);
+  const steerX = fwdX + (-fwdY) * corrMag;
+  const steerY = fwdY + fwdX * corrMag;
+  const angle = Math.atan2(steerY, steerX);
+
+  navTryAutoOpenDoor(localPos, angle, playerLayer, now);
+  state.navNextWp = { x: exitMouth.x, y: exitMouth.y };
+  state.allAutoPathPoints = [
+    { x: localPos.x, y: localPos.y },
+    { x: exitMouth.x, y: exitMouth.y },
+    ...(rawGoalPos ? [{ x: rawGoalPos.x, y: rawGoalPos.y }] : [])
+  ];
+
+  return {
+    done: false,
+    abort: false,
+    angle,
+    waypoints: state.allAutoPathPoints,
+    entryMouth,
+    exitMouth
+  };
+}
+
+/**
+ * Main Survev Multi-Layer Movement Planner (2-Layer A* + Off-Mesh Link State Machine).
  */
 function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs, sense, hazards, wantsMove, now, ignoreGas = false) {
   if (!localPos || !rawGoalPos) {
+    state.navNextWp = null;
     return { angle: null, breachObstacle: null, unreachable: false, stuckTargetAbort: false, isStairTransition: false, atSnappedEndpoint: false, waypoints: [] };
   }
 
   const pools = getCachedMapPools(now);
   const playerLayer = sense.layer;
-  const obstacles = wmGetNavObstaclesWithMemory(pools.obstacles || [], localPos, playerLayer, now);
-
-  // Handle multi-layer stair transition (ground 0 <-> stairs 2/3 <-> underground bunker 1)
+  const onStairLayer = (playerLayer & 2) !== 0;
+  const startFloor = playerLayer & 1;
   const safeTarget = ignoreGas ? rawGoalPos : navClampInsideLiveGas(rawGoalPos, sense.gas);
-  const stairPlan = navResolveStairWaypoint(localPos, safeTarget, goalLayer, playerLayer, obstacles, sense, ignoreGas);
-  const effectiveGoal = stairPlan ? stairPlan.point : safeTarget;
-  const isStairTransition = !!stairPlan;
+  const dstFloor = (typeof goalLayer === 'number') ? (goalLayer & 1) : startFloor;
 
-  // Phase B of stair traversal: walk directly through stair center -> exitPt without bunker U-wall detours
-  if (stairPlan && stairPlan.directTraverse) {
-    const angle = Math.atan2(effectiveGoal.y - localPos.y, effectiveGoal.x - localPos.x);
-    navTryAutoOpenDoor(localPos, angle, playerLayer, now);
-    state.allAutoPathPoints = [
-      { x: localPos.x, y: localPos.y },
-      ...stairPlan.waypoints,
-      { x: rawGoalPos.x, y: rawGoalPos.y }
-    ];
-    return {
-      angle,
-      breachObstacle: null,
-      unreachable: false,
-      stuckTargetAbort: false,
-      isStairTransition: true,
-      waypoints: state.allAutoPathPoints
-    };
+  // 0. If currently executing an Off-Mesh Stair Link, keep single ownership until cleanly exited!
+  if (navActiveLink) {
+    // Only cancel an active link if the caller switched target back to fromFloor while we haven't entered the stair yet
+    const relX = localPos.x - navActiveLink.link.center.x;
+    const relY = localPos.y - navActiveLink.link.center.y;
+    const insideBox = Math.abs(relX) <= navActiveLink.link.halfW + 0.3 && Math.abs(relY) <= navActiveLink.link.halfH + 0.3;
+    if (dstFloor === navActiveLink.fromFloor && !onStairLayer && !insideBox) {
+      navActiveLink = null;
+      navCachedPlan = null;
+    } else {
+      const step = navStepOffMeshLink(navActiveLink, localPos, playerLayer, rawGoalPos, now);
+      if (step.done || step.abort) {
+        navActiveLink = null;
+        navCachedPlan = null;
+      } else {
+        return {
+          angle: step.angle,
+          breachObstacle: null,
+          unreachable: false,
+          stuckTargetAbort: false,
+          isStairTransition: true,
+          atSnappedEndpoint: false,
+          waypoints: step.waypoints
+        };
+      }
+    }
+  }
+
+  // If bot spawned/drifted physically onto a stair layer (layer 2 or 3) without an active link,
+  // immediately bind to that stair's Off-Mesh Link toward dstFloor so it exits smoothly!
+  if (onStairLayer) {
+    const nearLinks = navBuildStairLinks(localPos.x - 12, localPos.x + 12, localPos.y - 12, localPos.y + 12);
+    let bestL = null;
+    let bestD = Infinity;
+    for (let i = 0; i < nearLinks.length; i++) {
+      const d = Math.hypot(nearLinks[i].center.x - localPos.x, nearLinks[i].center.y - localPos.y);
+      if (d < bestD) { bestD = d; bestL = nearLinks[i]; }
+    }
+    if (bestL && bestD <= Math.max(bestL.halfW, bestL.halfH) + 2.0) {
+      const toFl = dstFloor;
+      const fromFl = toFl ^ 1;
+      navActiveLink = {
+        id: bestL.id,
+        link: bestL,
+        fromFloor: fromFl,
+        toFloor: toFl,
+        startedAt: now,
+        lastCheckAt: now,
+        lastCheckPos: { x: localPos.x, y: localPos.y },
+      };
+      const step = navStepOffMeshLink(navActiveLink, localPos, playerLayer, rawGoalPos, now);
+      if (!step.done && !step.abort) {
+        return {
+          angle: step.angle,
+          breachObstacle: null,
+          unreachable: false,
+          stuckTargetAbort: false,
+          isStairTransition: true,
+          atSnappedEndpoint: false,
+          waypoints: step.waypoints
+        };
+      }
+      navActiveLink = null;
+    }
+  }
+
+  const obstacles0 = wmGetNavObstaclesWithMemory(pools.obstacles || [], localPos, 0, now);
+  const obstacles1 = wmGetNavObstaclesWithMemory(pools.obstacles || [], localPos, 1, now);
+  const curFloorObs = startFloor === 0 ? obstacles0 : obstacles1;
+
+  // Coarse cross-floor fallback ONLY when bot is >45u away from every staircase on the map
+  let effectiveGoal = safeTarget;
+  let effectiveGoalFloor = dstFloor;
+  if (startFloor !== dstFloor) {
+    const inWindowLinks = navBuildStairLinks(localPos.x - 46, localPos.x + 46, localPos.y - 46, localPos.y + 46);
+    if (inWindowLinks.length === 0) {
+      const allLinks = navBuildStairLinks(-1e6, 1e6, -1e6, 1e6);
+      let nearLink = null;
+      let nearD = Infinity;
+      for (let i = 0; i < allLinks.length; i++) {
+        const m = startFloor === 0 ? allLinks[i].mouth0 : allLinks[i].mouth1;
+        const d = Math.hypot(m.x - localPos.x, m.y - localPos.y);
+        if (d < nearD) { nearD = d; nearLink = allLinks[i]; }
+      }
+      if (nearLink) {
+        effectiveGoal = startFloor === 0 ? nearLink.mouth0 : nearLink.mouth1;
+        effectiveGoalFloor = startFloor;
+      }
+    }
   }
 
   const dGoal = Math.hypot(effectiveGoal.x - localPos.x, effectiveGoal.y - localPos.y);
+  const isCrossFloor = startFloor !== effectiveGoalFloor;
 
   // Expire finished wall slide recovery
   if (navSlideUntil > now) {
@@ -14744,7 +14988,8 @@ function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs
       breachObstacle: null,
       unreachable: false,
       stuckTargetAbort: false,
-      isStairTransition,
+      isStairTransition: isCrossFloor,
+      atSnappedEndpoint: false,
       waypoints: state.allAutoPathPoints || []
     };
   }
@@ -14755,7 +15000,7 @@ function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs
     navActiveBreachUntil = 0;
   }
 
-  // 2.0s Rolling Stuck & Oscillation Detector (strafe-aware & paused when busy healing/reloading/fighting/user-overridden)
+  // 2.0s Rolling Stuck & Oscillation Detector
   let isStuck2s = false;
   let stuckTargetAbort = false;
   const isDeliberateCombatStrafe = !!(goalKey && goalKey.startsWith('enemy_') && state.allAutoChosenLine && !state.allAutoChosenLine.isRicochet);
@@ -14786,11 +15031,11 @@ function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs
         const netDisp = Math.hypot(localPos.x - oldest.x, localPos.y - oldest.y);
         const goalProgress = oldest.dGoal - dGoal;
         if (isDeliberateCombatStrafe) {
-          if (netDisp < 0.7) {
-            isStuck2s = true;
-          }
-        } else if (dGoal > (isStairTransition ? 0.6 : 2.2)) {
-          if (netDisp < 1.1 || (netDisp < 2.2 && goalProgress < 0.9)) {
+          if (netDisp < 0.7) isStuck2s = true;
+        } else if (dGoal > (isCrossFloor ? 0.6 : 2.2)) {
+          // Pure net-displacement stuck check (NEVER penalize straight-line Euclidean goalProgress
+          // because valid wall detours and stair ascents temporarily move away from the straight line!)
+          if (netDisp < 1.0) {
             isStuck2s = true;
           }
         }
@@ -14812,7 +15057,7 @@ function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs
     };
   }
 
-  const effectiveKey = `${goalKey || ''}_${isStairTransition ? 'st' : (ignoreGoalObs?.__id ?? '')}`;
+  const effectiveKey = `${goalKey || ''}_${effectiveGoalFloor}_${ignoreGoalObs?.__id ?? ''}`;
   const isDynamic = !!(goalKey && (goalKey.startsWith('melee_') || goalKey.startsWith('enemy_') || goalKey.includes('retreat') || goalKey.startsWith('hazard_')));
   const replanInterval = isDynamic ? NAV_REPLAN_MOVING_MS : NAV_REPLAN_MS;
 
@@ -14820,19 +15065,32 @@ function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs
     !navCachedPlan.waypoints || navCachedPlan.waypoints.length === 0 ||
     now - navCachedPlan.time >= replanInterval ||
     navCachedPlan.key !== effectiveKey ||
-    navCachedPlan.layer !== playerLayer ||
+    navCachedPlan.floor !== startFloor ||
     Math.hypot(gridGoal.x - navCachedPlan.goalPos.x, gridGoal.y - navCachedPlan.goalPos.y) > 4.2 ||
     (navCachedPlan.breachObstacle && (navCachedPlan.breachObstacle.dead || !navCachedPlan.breachObstacle.active));
 
   let plan = navCachedPlan;
   if (needReplan) {
-    const astar = navComputeGridAStar(localPos, gridGoal, ignoreGoalObs, obstacles, hazards, sense, playerLayer, ignoreGas, 0, isClampedLongGoal);
+    const astar = navComputeMultiLayerAStar(
+      localPos,
+      startFloor,
+      gridGoal,
+      effectiveGoalFloor,
+      ignoreGoalObs,
+      obstacles0,
+      obstacles1,
+      hazards,
+      sense,
+      ignoreGas,
+      isClampedLongGoal
+    );
     plan = {
       time: now,
       key: effectiveKey,
-      layer: playerLayer,
+      floor: startFloor,
       goalPos: { x: gridGoal.x, y: gridGoal.y },
       waypoints: astar.waypoints,
+      firstLink: astar.firstLink,
       breachObstacle: astar.breachObstacle,
       unreachable: astar.unreachable,
       goalWasSnapped: !!astar.goalWasSnapped
@@ -14840,7 +15098,38 @@ function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs
     navCachedPlan = plan;
   }
 
-  // Consume reached & passed leading waypoints (eliminates 180-deg kickback around corners!)
+  // Check handoff to Detour OFFMESH_TRAVERSING when arriving at the planned Stair Portal mouth
+  if (plan.firstLink) {
+    const fl = plan.firstLink;
+    const entryMouth = fl.fromFloor === 0 ? fl.link.mouth0 : fl.link.mouth1;
+    const dMouth = Math.hypot(entryMouth.x - localPos.x, entryMouth.y - localPos.y);
+    if (dMouth <= 1.85 && !navWalkSegmentHitsRedWall(localPos, fl.link.center, curFloorObs, startFloor, null, 0.45)) {
+      navActiveLink = {
+        id: fl.link.id,
+        link: fl.link,
+        fromFloor: fl.fromFloor,
+        toFloor: fl.toFloor,
+        startedAt: now,
+        lastCheckAt: now,
+        lastCheckPos: { x: localPos.x, y: localPos.y },
+      };
+      const step = navStepOffMeshLink(navActiveLink, localPos, playerLayer, rawGoalPos, now);
+      if (!step.done && !step.abort) {
+        return {
+          angle: step.angle,
+          breachObstacle: null,
+          unreachable: false,
+          stuckTargetAbort: false,
+          isStairTransition: true,
+          atSnappedEndpoint: false,
+          waypoints: step.waypoints
+        };
+      }
+      navActiveLink = null;
+    }
+  }
+
+  // Consume reached & passed leading waypoints (prevents corner kickback)
   if (!Array.isArray(plan.waypoints)) plan.waypoints = [];
   while (plan.waypoints.length > 1) {
     const wp0 = plan.waypoints[0];
@@ -14864,12 +15153,12 @@ function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs
   const nextWp = wps.length > 0 ? wps[0] : effectiveGoal;
   let angle = Math.atan2(nextWp.y - localPos.y, nextWp.x - localPos.x);
   const dLastWp = wps.length === 1 ? Math.hypot(wps[0].x - localPos.x, wps[0].y - localPos.y) : Infinity;
-  const atSnappedEndpoint = !!(wps.length === 1 && ((plan.goalWasSnapped && dLastWp < 0.65) || (!isClampedLongGoal && dLastWp < 0.48)));
+  const atSnappedEndpoint = !plan.firstLink && !!(wps.length === 1 && ((plan.goalWasSnapped && dLastWp < 0.65) || (!isClampedLongGoal && dLastWp < 0.48)));
   if (atSnappedEndpoint) {
     angle = Math.atan2(effectiveGoal.y - localPos.y, effectiveGoal.x - localPos.x);
   }
 
-  // 0. Drop active breach lock if our path turned away from that obstacle
+  // Drop active breach lock if path turned away
   let activeBreach = navActiveBreachObs;
   if (activeBreach && !navDoesObstacleBlockPath(activeBreach, localPos, wps, effectiveGoal, 4.2, 1.15)) {
     navActiveBreachObs = null;
@@ -14877,7 +15166,7 @@ function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs
     activeBreach = null;
   }
 
-  // 1. Immediate proactive breach: ONLY if A*'s planned path physically intersects a live breakable obstacle
+  // Proactive breach if A* path passes through a live breakable obstacle
   const mReachImmediate = (sense?.melee?.offsetDist || 1.35) + (sense?.melee?.radius || 0.9) + 0.55;
   if (!activeBreach && plan.breachObstacle && !plan.breachObstacle.isMemory && plan.breachObstacle.active && !plan.breachObstacle.dead &&
       isSameLayer(plan.breachObstacle.layer || 0, playerLayer) && canMeleeBreakObstacle(plan.breachObstacle)) {
@@ -14891,7 +15180,7 @@ function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs
     }
   }
 
-  // 2. Backup Stuck Breach (2.0s): only breaches a breakable obstacle in narrow forward corridor blocking movement
+  // Backup stuck breach / slide recovery
   if (!activeBreach && isStuck2s) {
     navStuckHistory = [];
     const mReachStuck = (sense?.melee?.offsetDist || 1.35) + (sense?.melee?.radius || 0.9) + 1.2;
@@ -14907,8 +15196,8 @@ function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs
 
     if (!candidate) {
       let bestScore = Infinity;
-      for (let i = 0; i < obstacles.length; i++) {
-        const obs = obstacles[i];
+      for (let i = 0; i < curFloorObs.length; i++) {
+        const obs = curFloorObs[i];
         if (!obs || !obs.active || obs.dead || obs.isMemory || obs === ignoreGoalObs) continue;
         if (obs.isDoor && !obs.door?.locked) continue;
         if (!isSameLayer(obs.layer || 0, playerLayer)) continue;
@@ -14920,10 +15209,7 @@ function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs
         if (angDiff > 0.55) continue;
         if (!navDoesObstacleBlockPath(obs, localPos, wps, effectiveGoal, 4.0, 1.1)) continue;
         const sc = surf.dist + angDiff * 1.2;
-        if (sc < bestScore) {
-          bestScore = sc;
-          candidate = obs;
-        }
+        if (sc < bestScore) { bestScore = sc; candidate = obs; }
       }
     }
 
@@ -14933,7 +15219,6 @@ function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs
       navStuckCount = 0;
       activeBreach = candidate;
     } else {
-      // Stuck on indestructible wall -> slide perpendicular 450ms, abort target on 2nd failure
       navStuckCount++;
       navSlideSign = -navSlideSign;
       if (navStuckCount >= 2) {
@@ -14950,7 +15235,7 @@ function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs
           breachObstacle: null,
           unreachable: false,
           stuckTargetAbort: false,
-          isStairTransition,
+          isStairTransition: isCrossFloor || !!plan.firstLink,
           atSnappedEndpoint: false,
           waypoints: state.allAutoPathPoints || []
         };
@@ -14960,6 +15245,21 @@ function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs
 
   // Fallback wall-escape sweep if unreachable
   if (plan.unreachable && wps.length === 0 && !activeBreach) {
+    // CRITICAL (Navigation v2): On cross-floor unreachable (e.g. locked underground room / no open stair),
+    // NEVER walk toward the target's (x, y) on the wrong floor! Abort immediately at 0ms so RL drops it.
+    if (isCrossFloor) {
+      state.allAutoPathPoints = [];
+      state.navNextWp = null;
+      return {
+        angle: null,
+        breachObstacle: null,
+        unreachable: true,
+        stuckTargetAbort: true,
+        isStairTransition: true,
+        atSnappedEndpoint: false,
+        waypoints: []
+      };
+    }
     let escapeAngle = navUnreachableAngle;
     if (now >= navUnreachableUntil) {
       escapeAngle = angle;
@@ -14967,38 +15267,39 @@ function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs
       for (let k = 0; k < 16; k++) {
         const testAng = (k / 16) * Math.PI * 2;
         const probe = { x: localPos.x + Math.cos(testAng) * 4.0, y: localPos.y + Math.sin(testAng) * 4.0 };
-        const hit = navWalkSegmentHitsRedWall(localPos, probe, obstacles, playerLayer, ignoreGoalObs, 0.75);
+        const hit = navWalkSegmentHitsRedWall(localPos, probe, curFloorObs, startFloor, ignoreGoalObs, 0.75);
         if (hit) continue;
         const diff = Math.abs(normalizeAngle(testAng - angle));
-        if (diff < bestDiff) {
-          bestDiff = diff;
-          escapeAngle = testAng;
-        }
+        if (diff < bestDiff) { bestDiff = diff; escapeAngle = testAng; }
       }
       navUnreachableAngle = escapeAngle;
       navUnreachableUntil = now + 320;
     }
     state.allAutoPathPoints = [];
+    state.navNextWp = null;
     return {
       angle: escapeAngle,
       breachObstacle: null,
       unreachable: true,
       stuckTargetAbort,
-      isStairTransition,
+      isStairTransition: false,
       atSnappedEndpoint: false,
       waypoints: []
     };
   }
 
   const lastPathPt = wps.length > 0 ? wps[wps.length - 1] : localPos;
-  const canAppendTail = dGoal > 42
-    ? !navWalkSegmentHitsRedWall(lastPathPt, effectiveGoal, obstacles, playerLayer, ignoreGoalObs, 0.8)
-    : (!plan.unreachable && !isClampedLongGoal && wps.length > 0 && Math.hypot(effectiveGoal.x - lastPathPt.x, effectiveGoal.y - lastPathPt.y) > 0.15 && !navWalkSegmentHitsRedWall(lastPathPt, effectiveGoal, obstacles, playerLayer, ignoreGoalObs, 0.2));
+  const canAppendTail = !plan.firstLink && (
+    dGoal > 42
+      ? !navWalkSegmentHitsRedWall(lastPathPt, effectiveGoal, curFloorObs, startFloor, ignoreGoalObs, 0.8)
+      : (!plan.unreachable && !isClampedLongGoal && wps.length > 0 && Math.hypot(effectiveGoal.x - lastPathPt.x, effectiveGoal.y - lastPathPt.y) > 0.15 && !navWalkSegmentHitsRedWall(lastPathPt, effectiveGoal, curFloorObs, startFloor, ignoreGoalObs, 0.2))
+  );
+  state.navNextWp = wps.length > 0 ? { x: wps[0].x, y: wps[0].y } : null;
   state.allAutoPathPoints = [
     { x: localPos.x, y: localPos.y },
     ...wps,
     ...(canAppendTail ? [{ x: effectiveGoal.x, y: effectiveGoal.y }] : []),
-    ...(isStairTransition ? [{ x: rawGoalPos.x, y: rawGoalPos.y }] : [])
+    ...(plan.firstLink ? [{ x: rawGoalPos.x, y: rawGoalPos.y }] : [])
   ];
 
   return {
@@ -15006,7 +15307,7 @@ function navPlanMovement(localPos, rawGoalPos, goalKey, goalLayer, ignoreGoalObs
     breachObstacle: activeBreach,
     unreachable: !!plan.unreachable,
     stuckTargetAbort,
-    isStairTransition,
+    isStairTransition: isCrossFloor || !!plan.firstLink,
     atSnappedEndpoint,
     waypoints: state.allAutoPathPoints
   };
@@ -15133,7 +15434,7 @@ function mcRunAStarMove(ctx, targetPos, goalKey, targetLayer, ignoreObs, wantsMo
   let moveAngle = nav.angle;
   let shouldMoveNow = true;
   const trueMeleeHitReach = (ctx.sense.melee.offsetDist || 1.35) + (ctx.sense.melee.radius || 0.9);
-  const meleeStopReach = Math.max(1.22, trueMeleeHitReach - 0.35);
+  const meleeStopReach = pcComputeContainerStopDist(ctx.sense.melee);
 
   if (nav.breachObstacle && !ctx.sense.isReloading && !ctx.sense.isHealing) {
     const bSurf = getClosestPointOnObstacle(nav.breachObstacle, ctx.localPos);
@@ -15158,7 +15459,7 @@ function mcRunAStarMove(ctx, targetPos, goalKey, targetLayer, ignoreObs, wantsMo
     !nav.isStairTransition &&
     nav.atSnappedEndpoint &&
     goalKey &&
-    (goalKey.startsWith('loot_') || goalKey.startsWith('obs_') || goalKey.startsWith('special_') || goalKey.startsWith('puzzle_') || goalKey.startsWith('airdrop_obs_') || goalKey.startsWith('airdrop_arm_')) &&
+    (goalKey.startsWith('loot_') || goalKey.startsWith('airdrop_obs_') || goalKey.startsWith('airdrop_arm_')) &&
     Math.hypot(targetPos.x - ctx.localPos.x, targetPos.y - ctx.localPos.y) <= 2.05
   ) {
     shouldMoveNow = false;
@@ -15523,14 +15824,16 @@ function mcExecuteMovementOrder(moveOrder, ctx, preEval) {
     const surfPt = front ? front.surfPt : { x: stop.pos.x, y: stop.pos.y, dist: Math.hypot(stop.pos.x - ctx.localPos.x, stop.pos.y - ctx.localPos.y) };
     const wallBetween = diffFloor ? true : !!checkBulletObstacleIntersection(ctx.localPos, front ? front.rayPoint : surfPt, ctx.playerLayer, obs);
     const navTarget = (diffFloor || wallBetween) ? stop.pos : { x: surfPt.x, y: surfPt.y };
-    const stopDist = Math.max(1.22, (ctx.sense.melee.offsetDist || 1.35) + (ctx.sense.melee.radius || 0.9) - 0.35);
-    const wantsMove = diffFloor || wallBetween || surfPt.dist > stopDist;
+    const surfAng = normalizeAngle(Math.atan2(surfPt.y - ctx.localPos.y, surfPt.x - ctx.localPos.x) - (ctx.sense.melee.offsetAngle || 0));
+    const stopDist = pcComputeContainerStopDist(ctx.sense.melee);
+    const meleeHitsNow = !diffFloor && !wallBetween && pcCanServerMeleeHitObstacle(ctx.localPos, surfAng, ctx.sense.melee, obs, 0.06);
+    const meleeSolidHit = !diffFloor && !wallBetween && pcCanServerMeleeHitObstacle(ctx.localPos, surfAng, ctx.sense.melee, obs, 0.42);
+    const wantsMove = diffFloor || wallBetween || (!meleeSolidHit && surfPt.dist > stopDist) || (!meleeHitsNow && surfPt.dist > 1.12);
 
     state.allAutoGoalPos = diffFloor ? stop.pos : { x: surfPt.x, y: surfPt.y };
     const nav = mcRunAStarMove(ctx, navTarget, stop.key, stop.layer, diffFloor ? null : obs, wantsMove, false);
     if (nav.unreachable) wmMarkUnreachable(stop.key, ctx.now, 16000);
 
-    const surfAng = normalizeAngle(Math.atan2(surfPt.y - ctx.localPos.y, surfPt.x - ctx.localPos.x) - (ctx.sense.melee.offsetAngle || 0));
     result = {
       navAngle: nav.angle,
       breachObstacle: (nav.breachObstacle && nav.breachObstacle !== obs) ? nav.breachObstacle : null,
@@ -15539,10 +15842,11 @@ function mcExecuteMovementOrder(moveOrder, ctx, preEval) {
       meleeAngle: 0,
       meleeDist: 999,
       meleeReach: 3.25,
-      containerSurfDist: wallBetween ? 999 : surfPt.dist,
+      containerSurfDist: wallBetween ? 999 : (meleeHitsNow ? Math.min(surfPt.dist, 1.50) : surfPt.dist),
       containerSurfAngle: surfAng,
       containerWallBetween: wallBetween,
-      containerObs: obs
+      containerObs: obs,
+      containerMeleeHits: meleeHitsNow
     };
   } else if (stop.kind === 'special' && stop.obsRef) {
     const obs = stop.obsRef;
@@ -15587,11 +15891,19 @@ function mcExecuteMovementOrder(moveOrder, ctx, preEval) {
     const surfPt = front ? front.surfPt : { x: stop.pos.x, y: stop.pos.y, dist: Math.hypot(stop.pos.x - ctx.localPos.x, stop.pos.y - ctx.localPos.y) };
     const wallBetween = diffFloor ? true : !!checkBulletObstacleIntersection(ctx.localPos, front ? front.rayPoint : surfPt, ctx.playerLayer, obs);
     const navTarget = (diffFloor || wallBetween) ? stop.pos : { x: surfPt.x, y: surfPt.y };
-    const interactDist = Math.max(1.35, (obs.button?.interactionRad || 1.2) + 0.55);
-    const wantsMove = diffFloor || wallBetween || surfPt.dist > interactDist;
+    const interactDist = pcComputeButtonStopDist(obs);
+    const canInteractNow = !diffFloor && !wallBetween && pcCanServerInteractObstacle(ctx.localPos, obs, 1.0, 0.05);
+    const wantsMove = diffFloor || wallBetween || (!canInteractNow && surfPt.dist > interactDist);
 
     state.allAutoGoalPos = diffFloor ? stop.pos : { x: surfPt.x, y: surfPt.y };
-    const nav = mcRunAStarMove(ctx, navTarget, stop.key, stop.layer, diffFloor ? null : obs, wantsMove, false);
+    let nav;
+    if (!diffFloor && !wallBetween && wantsMove && surfPt.dist <= 3.0) {
+      const dAng = Math.atan2(surfPt.y - ctx.localPos.y, surfPt.x - ctx.localPos.x);
+      navApplyBotMovement(dAng, true, ctx.now);
+      nav = { angle: dAng, breachObstacle: null, unreachable: false, stuckTargetAbort: false, isStairTransition: false, atSnappedEndpoint: false };
+    } else {
+      nav = mcRunAStarMove(ctx, navTarget, stop.key, stop.layer, diffFloor ? null : obs, wantsMove, false);
+    }
     if (nav.unreachable) wmMarkUnreachable(stop.key, ctx.now, 16000);
 
     const lookAng = Math.atan2(surfPt.y - ctx.localPos.y, surfPt.x - ctx.localPos.x);
@@ -16736,7 +17048,7 @@ function acExecuteActionLayer(ctx, moveOrder, moveRes, preEval) {
     }
   }
 
-  if (canSwingMelee && moveRes?.containerObs && !moveRes.containerWallBetween && moveRes.containerSurfDist <= maxBreachReach) {
+  if (canSwingMelee && moveRes?.containerObs && !moveRes.containerWallBetween && (moveRes.containerMeleeHits || moveRes.containerSurfDist <= maxBreachReach || pcCanServerMeleeHitObstacle(localPos, moveRes.containerSurfAngle, sense.melee, moveRes.containerObs, 0.04))) {
     if (sense.activeSlot !== 2) {
       aiEquipSlot(2, sense.activeSlot, now);
     }
@@ -16853,7 +17165,7 @@ function acExecuteActionLayer(ctx, moveOrder, moveRes, preEval) {
 
   // Puzzle / Vault Switch Interaction (Press F inside interaction radius)
   if (moveRes?.puzzleObs && moveRes.puzzleObs.active && !moveRes.puzzleObs.dead && moveRes.puzzleObs.button?.canUse && !moveRes.puzzleObs.button.onOff && !moveRes.puzzleWallBetween) {
-    const pReach = Math.max(2.35, (moveRes.puzzleObs.button.interactionRad || 1.2) + 1.05);
+    const pReach = pcComputeButtonPressReach(moveRes.puzzleObs);
     if (moveRes.puzzleSurfDist <= pReach) {
       if (aiSendLoot(now)) {
         wmRecordPickupAttempt(activeStop.key, now, 10);
@@ -17304,12 +17616,57 @@ function buildRlV3Candidates(ctx, preEval) {
   lootRaw.sort((a, b) => b._sortScore - a._sortScore);
   const lootSlots = lootRaw.slice(0, 6);
 
-  // 2. Top-4 Break / Puzzle / Airdrop-Unlock Candidates
+  // 2. Top-4 Break / Puzzle / Airdrop-Unlock / Potato Candidates
   const breakRaw = [];
   const obsList = Array.isArray(ctx.obstacles) ? ctx.obstacles : [];
+  const bldsAll = Array.isArray(ctx.buildings) ? ctx.buildings : [];
+  const emittedPuzzleBtnIds = new Set();
+  const isWoodsMap = !!(sense.map && String(sense.map.name || '').toLowerCase().includes('woods'));
+
+  // 2a. Exact next-step puzzle buttons via SURVEV_PUZZLE_DB (Hydra, Club, Egg, Storm, Eye...)
+  for (let i = 0; i < bldsAll.length; i++) {
+    const b = bldsAll[i];
+    const pz = usResolveNextPuzzleTarget(b, obsList, isWoodsMap);
+    if (!pz || !pz.obs || !pz.obs.pos) continue;
+    const o = pz.obs;
+    const d = Math.hypot(o.pos.x - localPos.x, o.pos.y - localPos.y);
+    if (d > maxRange) continue;
+    const layer = typeof o.layer === 'number' ? o.layer : 0;
+    const diffFloor = !isSameLayer(layer, playerLayer);
+    if (diffFloor && d > 24.0) continue;
+    const key = `puzzle_${o.__id}`;
+    if (wmIsUnreachable(key, now)) continue;
+    if (!sense.gas?.inGas && !wmIsPointSafeFromGas(o.pos, sense.gas, 5.0)) continue;
+    const rawVal = pz.stepIdx > 1 ? 96 : 84;
+    const blocked = diffFloor ? 1 : (d > 3.5 && checkBulletObstacleIntersection(localPos, o.pos, playerLayer, o) ? 1 : 0);
+    const val = rawVal * (1 / (1 + (d + (blocked ? 6 : 0)) / 32)) * (diffFloor ? 0.42 : 1.0);
+    emittedPuzzleBtnIds.add(o.__id);
+    breakRaw.push({
+      id: o.__id,
+      key,
+      kind: 'puzzle',
+      subKind: 'puzzle_step',
+      adState: null,
+      obsRef: o,
+      buildingRef: b,
+      pos: { x: o.pos.x, y: o.pos.y },
+      layer,
+      isSameFloor: !diffFloor,
+      dx: (o.pos.x - localPos.x) / maxRange,
+      dy: (o.pos.y - localPos.y) / maxRange,
+      dist: d,
+      valueNorm: clamp(rawVal / 120, 0, 1),
+      blocked,
+      label: `PUZZLE ${pz.stepIdx}/${pz.totalSteps}: ${String(pz.pieceName || 'BTN').toUpperCase()}`,
+      modeLabel: 'PUZZLE',
+      _sortScore: val,
+    });
+  }
+
   for (let i = 0; i < obsList.length; i++) {
     const o = obsList[i];
     if (!o || !o.active || o.dead || !o.pos) continue;
+    if (emittedPuzzleBtnIds.has(o.__id)) continue;
     const d = Math.hypot(o.pos.x - localPos.x, o.pos.y - localPos.y);
     if (d > maxRange) continue;
     const layer = typeof o.layer === 'number' ? o.layer : 0;
@@ -17326,7 +17683,11 @@ function buildRlV3Candidates(ctx, preEval) {
       key = `ad_unlock_${o.__id}`;
       rawVal = 115;
       adState = adUnlock;
-    } else if (o.isButton && o.button && o.button.canUse && !o.button.onOff) {
+    } else if (usIsDoorOpenButton(o)) {
+      kind = 'puzzle';
+      key = `puzzle_${o.__id}`;
+      rawVal = 78;
+    } else if (o.isButton && !o.isPuzzlePiece && o.button && o.button.canUse && !o.button.onOff) {
       kind = 'puzzle';
       key = `puzzle_${o.__id}`;
       rawVal = 78;
@@ -17376,7 +17737,7 @@ function buildRlV3Candidates(ctx, preEval) {
     let curBld = null;
     for (let i = 0; i < blds.length; i++) {
       const b = blds[i];
-      if (!b || b.dead) continue;
+      if (!pcIsBuildingOnPlayerLayer(b, playerLayer)) continue;
       const bnd = rlExtractBoxBounds(b);
       if (!bnd) continue;
       if (localPos.x >= bnd.min.x - 0.5 && localPos.x <= bnd.max.x + 0.5 && localPos.y >= bnd.min.y - 0.5 && localPos.y <= bnd.max.y + 0.5) {

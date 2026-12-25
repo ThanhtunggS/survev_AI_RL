@@ -12,6 +12,14 @@ import re
 import sys
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+BOT_CORE_DIR = os.path.abspath(os.path.join(ROOT_DIR, "..", "survev_bot_core"))
+if BOT_CORE_DIR not in sys.path:
+    sys.path.insert(0, BOT_CORE_DIR)
+from brainCorePatches import (  # noqa: E402
+    NAVIGATOR_PATH as SHARED_NAVIGATOR_PATH,
+    load_physics_contract_js,
+    patch_shared_physics_and_actuators,
+)
 _EXT_ENV = os.environ.get("SURVEV_EXT_DIR")
 if _EXT_ENV:
     EXT_ROOT = os.path.abspath(_EXT_ENV)
@@ -216,12 +224,57 @@ function buildRlV3Candidates(ctx, preEval) {
   lootRaw.sort((a, b) => b._sortScore - a._sortScore);
   const lootSlots = lootRaw.slice(0, 6);
 
-  // 2. Top-4 Break / Puzzle / Airdrop-Unlock Candidates
+  // 2. Top-4 Break / Puzzle / Airdrop-Unlock / Potato Candidates
   const breakRaw = [];
   const obsList = Array.isArray(ctx.obstacles) ? ctx.obstacles : [];
+  const bldsAll = Array.isArray(ctx.buildings) ? ctx.buildings : [];
+  const emittedPuzzleBtnIds = new Set();
+  const isWoodsMap = !!(sense.map && String(sense.map.name || '').toLowerCase().includes('woods'));
+
+  // 2a. Exact next-step puzzle buttons via SURVEV_PUZZLE_DB (Hydra, Club, Egg, Storm, Eye...)
+  for (let i = 0; i < bldsAll.length; i++) {
+    const b = bldsAll[i];
+    const pz = usResolveNextPuzzleTarget(b, obsList, isWoodsMap);
+    if (!pz || !pz.obs || !pz.obs.pos) continue;
+    const o = pz.obs;
+    const d = Math.hypot(o.pos.x - localPos.x, o.pos.y - localPos.y);
+    if (d > maxRange) continue;
+    const layer = typeof o.layer === 'number' ? o.layer : 0;
+    const diffFloor = !isSameLayer(layer, playerLayer);
+    if (diffFloor && d > 24.0) continue;
+    const key = `puzzle_${o.__id}`;
+    if (wmIsUnreachable(key, now)) continue;
+    if (!sense.gas?.inGas && !wmIsPointSafeFromGas(o.pos, sense.gas, 5.0)) continue;
+    const rawVal = pz.stepIdx > 1 ? 96 : 84;
+    const blocked = diffFloor ? 1 : (d > 3.5 && checkBulletObstacleIntersection(localPos, o.pos, playerLayer, o) ? 1 : 0);
+    const val = rawVal * (1 / (1 + (d + (blocked ? 6 : 0)) / 32)) * (diffFloor ? 0.42 : 1.0);
+    emittedPuzzleBtnIds.add(o.__id);
+    breakRaw.push({
+      id: o.__id,
+      key,
+      kind: 'puzzle',
+      subKind: 'puzzle_step',
+      adState: null,
+      obsRef: o,
+      buildingRef: b,
+      pos: { x: o.pos.x, y: o.pos.y },
+      layer,
+      isSameFloor: !diffFloor,
+      dx: (o.pos.x - localPos.x) / maxRange,
+      dy: (o.pos.y - localPos.y) / maxRange,
+      dist: d,
+      valueNorm: clamp(rawVal / 120, 0, 1),
+      blocked,
+      label: `PUZZLE ${pz.stepIdx}/${pz.totalSteps}: ${String(pz.pieceName || 'BTN').toUpperCase()}`,
+      modeLabel: 'PUZZLE',
+      _sortScore: val,
+    });
+  }
+
   for (let i = 0; i < obsList.length; i++) {
     const o = obsList[i];
     if (!o || !o.active || o.dead || !o.pos) continue;
+    if (emittedPuzzleBtnIds.has(o.__id)) continue;
     const d = Math.hypot(o.pos.x - localPos.x, o.pos.y - localPos.y);
     if (d > maxRange) continue;
     const layer = typeof o.layer === 'number' ? o.layer : 0;
@@ -238,7 +291,11 @@ function buildRlV3Candidates(ctx, preEval) {
       key = `ad_unlock_${o.__id}`;
       rawVal = 115;
       adState = adUnlock;
-    } else if (o.isButton && o.button && o.button.canUse && !o.button.onOff) {
+    } else if (usIsDoorOpenButton(o)) {
+      kind = 'puzzle';
+      key = `puzzle_${o.__id}`;
+      rawVal = 78;
+    } else if (o.isButton && !o.isPuzzlePiece && o.button && o.button.canUse && !o.button.onOff) {
       kind = 'puzzle';
       key = `puzzle_${o.__id}`;
       rawVal = 78;
@@ -288,7 +345,7 @@ function buildRlV3Candidates(ctx, preEval) {
     let curBld = null;
     for (let i = 0; i < blds.length; i++) {
       const b = blds[i];
-      if (!b || b.dead) continue;
+      if (!pcIsBuildingOnPlayerLayer(b, playerLayer)) continue;
       const bnd = rlExtractBoxBounds(b);
       if (!bnd) continue;
       if (localPos.x >= bnd.min.x - 0.5 && localPos.x <= bnd.max.x + 0.5 && localPos.y >= bnd.min.y - 0.5 && localPos.y <= bnd.max.y + 0.5) {
@@ -776,7 +833,10 @@ def main():
     included = 0
     total_lines = 0
     for rel in CORE_MODULES:
-        full = os.path.join(EXT_ROOT, rel)
+        if rel == "src/ai/navigator.js":
+            full = SHARED_NAVIGATOR_PATH if os.path.exists(SHARED_NAVIGATOR_PATH) else os.path.join(EXT_ROOT, rel)
+        else:
+            full = os.path.join(EXT_ROOT, rel)
         if not os.path.exists(full):
             print(f"ERROR: Missing required module {full}", file=sys.stderr)
             sys.exit(1)
@@ -787,8 +847,12 @@ def main():
         included += 1
         cleaned = strip_module_syntax(raw)
         cleaned = patch_anti_jitter_module(rel, cleaned)
+        cleaned = patch_shared_physics_and_actuators(rel, cleaned, enable_potato=True)
         cleaned = patch_rl_v3_modules(rel, cleaned)
         chunks.append(f"\n// ==================== {rel} ====================\n{cleaned}\n")
+        if rel == "src/math/hitboxes.js":
+            pc_js = load_physics_contract_js(strip_module_syntax)
+            chunks.append(f"\n// ==================== survev_bot_core/physicsContract.js ====================\n{pc_js}\n")
 
     companion_chunks = []
     for rel in COMPANION_SCRIPTS:

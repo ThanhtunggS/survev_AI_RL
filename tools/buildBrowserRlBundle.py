@@ -21,6 +21,15 @@ from buildExtensionBrain import (
     ROOT_DIR,
     patch_anti_jitter_module,
     patch_rl_v3_modules,
+    strip_module_syntax,
+)
+
+BOT_CORE_DIR = os.path.abspath(os.path.join(ROOT_DIR, "..", "survev_bot_core"))
+if BOT_CORE_DIR not in sys.path:
+    sys.path.insert(0, BOT_CORE_DIR)
+from brainCorePatches import (  # noqa: E402
+    load_physics_contract_js,
+    patch_shared_physics_and_actuators,
 )
 
 SRC_BUNDLE = os.path.join(EXT_ROOT, "survev_aim_assist.js")
@@ -261,6 +270,7 @@ class RlBrowserController {
     this.prevHealMode = 0;
     this.prevLogProb = 0;
     this.prevValue = 0;
+    this.prevPolicyVersion = 0;
     this.currentCmdObj = { cmd: 0, moveDx: 0, moveDy: 0, healMode: 0, targetEntityId: 0 };
     this.lastDecisionAt = 0;
     this.inBunker = false;
@@ -578,6 +588,7 @@ class RlBrowserController {
         this.episodeSteps += 1;
         this.transitionQueue.push({
           botId: this.botId,
+          policyVersion: this.prevPolicyVersion,
           obs: this.prevObs,
           validCmdMask: this.prevValidMask,
           cmd: this.prevCmd,
@@ -601,6 +612,7 @@ class RlBrowserController {
       this.prevHealMode = out.healMode;
       this.prevLogProb = out.logProb;
       this.prevValue = out.value;
+      this.prevPolicyVersion = this.version | 0;
 
       let tid = 0;
       const v3Cand = state.lastV3Candidates || null;
@@ -637,6 +649,7 @@ class RlBrowserController {
       this.episodeReward += sr;
       this.transitionQueue.push({
         botId: this.botId,
+        policyVersion: this.prevPolicyVersion,
         obs: this.prevObs,
         validCmdMask: this.prevValidMask,
         cmd: this.prevCmd,
@@ -703,17 +716,19 @@ def main():
     with open(SRC_BUNDLE, "r", encoding="utf-8") as f:
         code = f.read()
 
-    # Apply the exact same anti-jitter and RL V3 patches as the Node.js factory
+    # Apply the exact same anti-jitter, RL V3, and shared 1:1 physics patches as the Node.js factory
     code = patch_anti_jitter_module("src/ai/priorityMatrix.js", code)
     code = patch_rl_v3_modules("src/ai/brain.js", code)
     code = patch_rl_v3_modules("src/ai/movementController.js", code)
     code = patch_rl_v3_modules("src/ai/actionController.js", code)
     code = patch_rl_v3_modules("src/loot/autoLoot.js", code)
+    code = patch_shared_physics_and_actuators("bundle", code, enable_potato=True)
 
-    # Inject RL browser engine right before tick()
+    # Inject shared physics contract + RL browser engine right before tick()
+    physics_contract_js = load_physics_contract_js(strip_module_syntax)
     anchor_fn = "function updateAllAutomaticTargeting(sense, enemies, now = performance.now()) {"
     assert anchor_fn in code, "Missing updateAllAutomaticTargeting anchor in survev_aim_assist.js"
-    code = code.replace(anchor_fn, RL_BROWSER_ENGINE_JS + "\n" + anchor_fn, 1)
+    code = code.replace(anchor_fn, physics_contract_js + "\n" + RL_BROWSER_ENGINE_JS + "\n" + anchor_fn, 1)
 
     # Hook beforeTick inside the main browser tick() loop
     tick_call = "  // 4. All-Automatic AI Bot (Navigation + Priority Matrix + Action Planning)\n  updateAllAutomaticTargeting(sense, enemies, now);"
